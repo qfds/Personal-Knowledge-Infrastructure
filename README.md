@@ -72,10 +72,6 @@ wsl -d Ubuntu -u root -- sh /path/to/KnowBase/knowbase/deploy/run_api.sh
 
 ## 端到端闭环（V1 已跑通）
 
-4. 验证问题：
-   - “示例数据中心的服务器部署在哪里？” → 命中“零境外数据传输”段落（语义检索）
-   - “哪些客户的授权在 2025 年到期？” → 命中 `A1:F48` 客户授权表（结构化表格精确查询）
-
 ### 模型配置
 - 默认 `mock`（离线联调，不调用真实模型）。
 - UI“模型配置”页内置：DeepSeek、腾讯混元 Hy、**NVIDIA NIM**（`https://integrate.api.nvidia.com/v1`）、自定义 OpenAI 兼容端点。填入 Base URL / API Key / 模型名后，先点 **“测试连接”** 真实发一次最小请求验证，再点“保存并启用”。密钥写入 `backend/config/models.yaml`，请自行保管。
