@@ -1,0 +1,31 @@
+# KnowBase 项目配置（V1 / M0-M1）
+# 项目名：KnowBase（原名 PKI，与“公钥基础设施”冲突，已按评审结论改名）
+project:
+  name: KnowBase
+  version: "1.0"
+  created_at: "2026-12-17"
+
+# 数据源根目录。使用逻辑名绑定，路径可变、身份不变。
+source_roots:
+  - name: LOCAL_D
+    path: "D:\\KnowBaseArchive"
+    type: local_ssd
+    description: "D 盘档案区（待建立，当前为空）"
+
+# 系统运行数据放在工作区内；正式部署时迁移到 WSL2 Linux 文件系统。
+runtime:
+  data_dir: "data"
+  report_dir: "reports"
+  db_dir: "data/db"
+  parsed_dir: "data/parsed"
+
+# 支持的文档格式（M0 盘点分类用）。
+supported_extensions:
+  pdf: [".pdf"]
+  word: [".doc", ".docx", ".dot", ".dotx"]
+  excel: [".xls", ".xlsx", ".xlsm", ".xlsb"]
+  ppt: [".ppt", ".pptx", ".pptm"]
+  email: [".eml", ".msg", ".pst", ".ost"]
+  image: [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif"]
+  text: [".txt", ".md", ".html", ".htm", ".csv", ".json", ".xml", ".log"]
+  archive: [".zip", ".rar", ".7z", ".gz", ".tar"]

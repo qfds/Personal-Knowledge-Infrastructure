@@ -1,0 +1,55 @@
+# KnowBase 模型配置 —— 由 Web UI 自动更新
+llm:
+  active: nvidia
+  timeout_seconds: 120
+  temperature: 0.2
+  max_tokens: 2048
+  providers:
+    deepseek:
+      name: DeepSeek
+      base_url: https://api.deepseek.com/v1
+      api_key: YOUR_DEEPSEEK_API_KEY
+      model: deepseek-chat
+    hy:
+      name: 腾讯混元 Hy
+      base_url: https://api.hunyuan.cloud.tencent.com/v1
+      api_key: ''
+      model: hunyuan-turbo
+    nvidia:
+      name: NVIDIA NIM
+      base_url: https://integrate.api.nvidia.com/v1
+      api_key: YOUR_NVIDIA_API_KEY
+      model: nvidia/nemotron-3-ultra-550b-a55b
+    custom:
+      name: 自定义 OpenAI 兼容端点
+      base_url: http://127.0.0.1:11434/v1
+      api_key: ollama
+      model: qwen2.5:7b
+    mock:
+      name: Mock离线联调
+      base_url: ''
+      api_key: ''
+      model: mock
+embedding:
+  model_name: BAAI/bge-m3
+  device: cpu
+  dimension: 1024
+  query_instruction: ''
+  batch_size: 8
+reranker:
+  model_name: BAAI/bge-reranker-v2-m3
+  device: cpu
+  enabled: true
+retrieval:
+  dense_top_k: 50
+  bm25_top_k: 100
+  rerank_top_n: 60
+  final_context: 10
+  rrf_k: 60
+  max_per_doc_final: 4    # 最终答案上下文中单文档最多贡献的证据数
+  pool_per_doc: 20        # 重排候选池中单文档最多贡献的候选数，保障跨文档覆盖
+security:
+  cloud_allowed_levels:
+  - L1
+  - L2
+  redact_pii: false

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.log
+.env
+data/parsed/
+data/db/
+reports/
+.DS_Store
