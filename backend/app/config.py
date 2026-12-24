@@ -50,7 +50,8 @@ def get_allowed_origins() -> list[str]:
     origins = api.get("allowed_origins") if isinstance(api, dict) else None
     if isinstance(origins, list):
         return [str(o) for o in origins if o]
-    return ["http://127.0.0.1:8080", "http://localhost:8080"]
+    return ["http://127.0.0.1:8000", "http://localhost:8000",
+                "http://127.0.0.1:8080", "http://localhost:8080"]
 
 
 def get_api_token() -> str | None:

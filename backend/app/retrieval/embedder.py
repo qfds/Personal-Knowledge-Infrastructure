@@ -5,7 +5,9 @@ bge-reranker-v2-m3 Cross-Encoder. Both run on CPU on this machine.
 Model loading is lazy so the API can boot before the model files are cached.
 """
 from __future__ import annotations
+import hashlib
 import threading
+from collections import OrderedDict
 from typing import Iterable
 
 from ..config import load_config
@@ -67,8 +69,24 @@ class Embedder:
             out[idx] = vecs[pos].tolist()
         return out
 
+    _query_cache: "OrderedDict[str, list[float]]" = OrderedDict()
+    _query_cache_lock = threading.Lock()
+
     def encode_query(self, text: str) -> list[float]:
-        return self.encode([text])[0]
+        # Exact-repeat questions (re-ask, replay, quick+deep same
+        # question) skip the CPU encode.  Key is the exact text; the
+        # embedding model is fixed per process.
+        with self._query_cache_lock:
+            hit = self._query_cache.get(text)
+            if hit is not None:
+                self._query_cache.move_to_end(text)
+                return list(hit)
+        vec = self.encode([text])[0]
+        with self._query_cache_lock:
+            self._query_cache[text] = list(vec)
+            while len(self._query_cache) > 128:
+                self._query_cache.popitem(last=False)
+        return vec
 
 
 class Reranker:
@@ -99,15 +117,45 @@ class Reranker:
     def ready(self) -> bool:
         return self._model is not None
 
+    _score_cache: "OrderedDict[str, float]" = OrderedDict()
+    _score_cache_lock = threading.Lock()
+
     def score(self, query: str, passages: list[str]) -> list[float]:
         if not self.enabled or not passages:
             return [0.0] * len(passages)
         # S1-02: no Jaccard/lexical-overlap branch. A model load failure
         # raises here so retrieval fails loudly instead of fake reranking.
-        model = self._load()
-        pairs = [[query, p] for p in passages]
-        # Cap token length: BGE-M3 reranker defaults to 8192 tokens, which is
-        # far more than needed for 400-800 token chunks and makes CPU inference
-        # very slow. 512 keeps full signal for our chunks at ~1/3 the latency.
-        scores = model.predict(pairs, batch_size=8, max_length=512)
-        return [float(s) for s in scores]
+        # Exact (query, passage) score cache: re-asking the same
+        # question (quick then deep, replay, retry after disconnect)
+        # reuses scores instead of re-running the CPU cross-encoder,
+        # which is the dominant query cost.  Passage text is hashed,
+        # so changed content is a different key; scores are identical
+        # to recomputation (same model, same input).
+        keys = [hashlib.sha256(
+                    (self.model_name + "\x00" + query + "\x00" + p)
+                    .encode("utf-8")).hexdigest() for p in passages]
+        out: list = [None] * len(passages)
+        miss_idx = []
+        with self._score_cache_lock:
+            for i, k in enumerate(keys):
+                v = self._score_cache.get(k)
+                if v is None:
+                    miss_idx.append(i)
+                else:
+                    self._score_cache.move_to_end(k)
+                    out[i] = v
+        if miss_idx:
+            model = self._load()
+            pairs = [[query, passages[i]] for i in miss_idx]
+            # Cap token length: BGE-M3 reranker defaults to 8192 tokens,
+            # far more than needed for 400-800 token chunks and makes
+            # CPU inference very slow. 512 keeps full signal for our
+            # chunks at ~1/3 the latency.
+            scores = model.predict(pairs, batch_size=8, max_length=512)
+            with self._score_cache_lock:
+                for i, s in zip(miss_idx, scores):
+                    out[i] = float(s)
+                    self._score_cache[keys[i]] = float(s)
+                while len(self._score_cache) > 2048:
+                    self._score_cache.popitem(last=False)
+        return out

@@ -1846,6 +1846,11 @@ def _applied_question_counts(cur) -> dict:
 
     Distinct trace ids across execution logs and feedback bindings, so
     one question never counts twice.  Zero means never used.
+
+    Only deep-QA executions (chat/chat_stream) count as "applied to
+    a question": quick searches also write execution logs, and
+    counting them inflated the number (Azure V1 showed 10 applied
+    while only 2 were actual questions, the rest quick searches).
     """
     cur.execute(
         "SELECT recipe_id, recipe_version,"
@@ -1853,6 +1858,7 @@ def _applied_question_counts(cur) -> dict:
         "  SELECT recipe_id, recipe_version,"
         "   COALESCE(trace_id::text, request_id, id::text) AS trace_key"
         "   FROM recipe_execution_logs"
+        "   WHERE kind IN ('chat', 'chat_stream')"
         "  UNION"
         "  SELECT recipe_id, recipe_version, trace_id::text AS trace_key"
         "   FROM recipe_feedback WHERE recipe_id IS NOT NULL"
@@ -2364,18 +2370,23 @@ def feedback_stats_by_recipe(store) -> dict:
     dec_case = ("CASE WHEN left(cm.answer,200) LIKE '%%【决策：充分回答】%%'"
                 " THEN '充分回答' WHEN left(cm.answer,200) LIKE '%%【决策：部分回答】%%'"
                 " THEN '部分回答' WHEN left(cm.answer,200) LIKE '%%【决策：不足拒答】%%'"
-                " THEN '不足拒答' ELSE '未声明' END")
+                " THEN '不足拒答' WHEN left(cm.answer,200) LIKE '%%【决策：无本地模型】%%'"
+                " THEN '无本地模型' ELSE '未声明' END")
     with store.connect() as c, c.cursor() as cur:
         cur.execute(
             "SELECT (SELECT count(*) FROM chat_messages) AS answers,"
             " count(DISTINCT rf.chat_id) FILTER (WHERE rf.chat_id IS NOT NULL) AS rated,"
             " count(*) FILTER (WHERE rf.satisfaction IS NOT NULL) AS effective_n,"
+            " count(rf.factual) AS factual_n,"
+            " count(rf.evidence) AS evidence_n,"
             " avg(rf.satisfaction) AS avg_satisfaction FROM recipe_feedback rf")
         t = _clean_row(cur.fetchone())
         answers = int(t.get("answers") or 0); rated = int(t.get("rated") or 0)
         eff = int(t.get("effective_n") or 0)
         totals = {"answers": answers, "rated": rated,
                   "unrated": max(answers - rated, 0), "effective_n": eff,
+                  "factual_n": int(t.get("factual_n") or 0),
+                  "evidence_n": int(t.get("evidence_n") or 0),
                   "coverage_pct": round(rated / answers * 100, 1) if answers else None,
                   "avg_satisfaction": (float(t["avg_satisfaction"])
                                        if t.get("avg_satisfaction") is not None else None)}
@@ -2456,9 +2467,12 @@ def feedback_stats_by_recipe(store) -> dict:
         cur.execute(f"SELECT {dec_case} AS decision, count(*) AS n"
                     " FROM chat_messages cm GROUP BY decision")
         dec = {r["decision"]: int(r["n"]) for r in cur.fetchall()}
+        _dec_keys = ["充分回答", "部分回答", "不足拒答", "未声明"]
+        if dec.get("无本地模型"):
+            _dec_keys.insert(3, "无本地模型")
         decisions = [{"decision": k, "n": dec.get(k, 0),
                       "pct": round(dec.get(k, 0) / answers * 100, 1) if answers else None}
-                     for k in ("充分回答", "部分回答", "不足拒答", "未声明")]
+                     for k in _dec_keys]
         cur.execute(
             "SELECT COALESCE(NULLIF(btrim(model), ''), '未记录') AS model,"
             " count(*) AS n FROM chat_messages GROUP BY 1 ORDER BY n DESC, model")
@@ -2477,4 +2491,6 @@ def feedback_stats_by_recipe(store) -> dict:
                 "model_list": model_list,
                 "caliber": "answers=历史回答总量; rated=已绑定评价; "
                            "effective_n=有星级评价; 平均分仅用 effective_n; "
+                           "事实/证据维度可选, factual_n/evidence_n 可小于 "
+                           "effective_n; 已应用问题数只计深度问答不含快速检索; "
                            "未评价不计零分; n<10 不排名"}

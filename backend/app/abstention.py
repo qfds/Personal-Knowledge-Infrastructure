@@ -144,7 +144,8 @@ def parse_declared_decision(answer: str) -> str | None:
 
 def reconcile_decision(answer: str, signals: dict, gate: dict,
                        fact_assessment: dict | None,
-                       llm_called: bool = True) -> dict:
+                       llm_called: bool = True,
+                       override: dict | None = None) -> dict:
     """Final three-state decision record (FEA Decision, design sec.2).
     The model's declared state is kept verbatim; inconsistencies with
     the fact grading / abstention markers are flagged, never silently
@@ -169,7 +170,12 @@ def reconcile_decision(answer: str, signals: dict, gate: dict,
         flags.append("answer_or_partial_with_abstention_marker")
     if declared == "ABSTAIN" and not marker:
         flags.append("abstain_without_marker_phrase")
-    if gate.get("forced_abstain"):
+    if override:
+        # e.g. evidence exists but no local model may read it: that is
+        # NOT evidence insufficiency and must not be recorded as such.
+        final = override.get("decision", "ABSTAIN")
+        source = override.get("source", "override")
+    elif gate.get("forced_abstain"):
         final, source = "ABSTAIN", "signal_gate"
     elif declared:
         final, source = declared, "model_declared"
@@ -183,7 +189,8 @@ def reconcile_decision(answer: str, signals: dict, gate: dict,
     return {
         "schema": "fea-m5-2-decision-v1",
         "decision": final,
-        "decision_label": DECISION_LABELS[final],
+        "decision_label": (override or {}).get("label")
+                          or DECISION_LABELS.get(final, final),
         "declared_decision": declared,
         "source": source,
         "llm_called": llm_called,
@@ -199,7 +206,8 @@ def reconcile_decision(answer: str, signals: dict, gate: dict,
             final == "PARTIAL" and valid_direct >= 1 and unconfirmed >= 1
             and "尚待补充材料确认" in (answer or "")),
         "consistency_flags": flags,
-        "reason": gate.get("reason") if source == "signal_gate" else
+        "reason": (override or {}).get("reason") if override else
+                  gate.get("reason") if source == "signal_gate" else
                   f"model declared {declared}" if declared else
                   "no declared decision; marker fallback",
     }
@@ -216,6 +224,37 @@ def abstention_answer() -> str:
             "数值或结论。\n\n"
             "事实分级清单：\n"
             "- [UNCONFIRMED] 所问事项 缺失证据：无语义相关的候选证据片段")
+
+
+def no_local_model_answer(evidence_count: int, top_score=None,
+                          model_name: str = "",
+                          strict_local: bool = True) -> str:
+    """Evidence was retrieved but no model may read it.
+
+    Distinct from evidence insufficiency: strict-local mode forbids
+    sending fragments to the configured cloud model and no local
+    generation model is configured (or, in standard mode, every hit
+    is above the cloud-allowed sensitivity levels).  Saying
+    "evidence insufficient" here would be false -- the top hit can
+    score 0.99 -- so the answer names the real blocker.
+    """
+    score_txt = (f"（最高相关性 {float(top_score):.4f}）"
+                 if top_score is not None else "")
+    if strict_local:
+        cause = ("当前已开启「仅本地」模式，禁止把知识库片段发送到云端模型；"
+                 f"当前配置的模型「{model_name or '未命名'}」是云端模型，"
+                 "本机未配置本地生成模型，因此没有调用模型生成回答。")
+    else:
+        cause = ("检索到的证据全部高于允许发送云端的敏感度等级，"
+                 f"不能发送给当前云端模型「{model_name or '未命名'}」；"
+                 "本机也未配置本地生成模型，因此没有调用模型生成回答。")
+    return ("【决策：无本地模型】\n"
+            f"已检索到 {evidence_count} 条证据{score_txt}，证据本身并不缺失。"
+            f"{cause}这不是证据不足。\n\n"
+            "处理办法：切回「可发云端」后重新提问；在设置页配置本地模型；"
+            "或用快速检索直接查看原文片段（证据链中已列出）。\n\n"
+            "事实分级清单：\n"
+            "- [UNCONFIRMED] 所问事项 缺失的是本地生成模型，不是证据")
 
 
 def joint_gate_evaluate(before: dict, after: dict) -> dict:

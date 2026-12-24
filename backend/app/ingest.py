@@ -610,7 +610,8 @@ class Ingestor:
                     "attempt_id": attempt, "target_index_version": target_version,
                     "truncated": capped, "truncations": truncations, "cleanup": cleanup}
         except Exception as exc:
-            err_obj = {"error": str(exc), "error_type": type(exc).__name__}
+            err_obj = {"error": str(exc), "message": str(exc),
+                       "error_type": type(exc).__name__}
             if parse_run_id:
                 try:
                     self.store.finish_parse_run(parse_run_id, "failed", error=err_obj)

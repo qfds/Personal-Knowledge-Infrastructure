@@ -1,5 +1,6 @@
 @echo off
-REM KnowBase API launcher (WSL2, port 8000).
-for /f "delims=" %%i in ('wsl -d Ubuntu wslpath -a "%~dp0"') do set KB_WSL=%%i
-echo Starting KnowBase API (WSL2, port 8000) ...
-wsl -d Ubuntu -u root -- sh %KB_WSL%/deploy/run_api.sh
+REM Removed: the Web UI is now served by the API on port 8000.
+REM Use start_all.bat instead. This stub remains only because the
+REM publishing channel cannot delete files from the repository.
+echo This launcher was removed. Run start_all.bat and open http://127.0.0.1:8000
+pause

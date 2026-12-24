@@ -1,7 +1,10 @@
 """KnowBase FastAPI application — V1.1 full-featured personal knowledge infrastructure."""
 from __future__ import annotations
+import copy
 import hmac
 import json
+import unicodedata
+from collections import OrderedDict
 import hashlib
 import logging
 import time
@@ -14,7 +17,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from qdrant_client import QdrantClient
 
@@ -31,15 +34,20 @@ from .config import (
 from .db.store import Store
 from .ingest import Ingestor
 from .abstention import (abstention_answer, compute_signals,
-                         reconcile_decision, signal_gate)
+                         no_local_model_answer, reconcile_decision,
+                         signal_gate)
 from .fea import assess_answer_facts
 from .llm import (
     PROMPT_VERSION,
     apply_security_gate,
     get_llm,
     is_local_endpoint,
+    create_provider,
+    delete_provider,
     mask_providers,
+    model_availability,
     save_llm_config,
+    set_active_provider,
     save_security_config,
     test_candidate,
     OpenAICompatibleLLM,
@@ -99,7 +107,7 @@ app.add_middleware(
 )
 
 
-def decide_auth(origin, auth_header, path, method, allowed_origins, configured_token):
+def decide_auth(origin, auth_header, path, method, allowed_origins, configured_token, host=None):
     """Pure S1-12 auth decision. Returns (status, detail) or (None, None) to allow.
 
     Order: Origin present and not whitelisted -> 403 (before token check,
@@ -109,7 +117,12 @@ def decide_auth(origin, auth_header, path, method, allowed_origins, configured_t
     response. Never logs the Authorization header value.
     """
     if origin is not None and origin not in allowed_origins:
-        return 403, "Origin 不在白名单"
+        # Same-origin UI served by the API itself (:8000): Origin netloc == Host
+        # is allowed for any address (LAN/Tailscale/localhost) without listing
+        # each in the whitelist. Cross-origin still requires the whitelist.
+        netloc = origin.split("://", 1)[-1].split("/", 1)[0]
+        if not host or netloc != host:
+            return 403, "Origin 不在白名单"
     if method == "OPTIONS":
         return None, None
     if path == "/api/v1/health":
@@ -154,6 +167,7 @@ class _AuthMiddleware:
         status, detail = decide_auth(
             headers.get("origin"), headers.get("authorization"), path,
             scope.get("method", ""), get_allowed_origins(), get_api_token(),
+            host=headers.get("host"),
         )
         if status is not None:
             await _send_json(send, status, error_payload(status, detail))
@@ -352,23 +366,28 @@ def _resolve_root(source_root_name: str | None = None) -> dict:
 
 
 @app.get("/")
+@app.get("/index.html")
 def root_ui():
     idx = KNOWBASE_DIR / "frontend" / "index.html"
     if idx.is_file():
-        return FileResponse(idx)
+        return FileResponse(idx, headers={"Cache-Control": "no-cache"})
     return {"service": "KnowBase API", "version": "1.1"}
 
 
 @app.get("/config.js")
 def frontend_config():
-    """Serve the generated frontend/config.js when the UI is served by the API itself.
+    """Serve window.KB_API_TOKEN for the same-origin UI (merged into :8000).
 
-    The primary path is start_frontend.bat (http.server on :8080); this keeps
-    the :8000-served UI working identically. Same file, same visibility."""
-    p = KNOWBASE_DIR / "frontend" / "config.js"
-    if not p.is_file():
-        raise HTTPException(404, "config.js 未生成，请先运行 start_frontend.bat")
-    return FileResponse(p, media_type="application/javascript")
+    Generated dynamically from deploy/.env (same content the old
+    start_frontend.bat wrote to frontend/config.js), so no static file or
+    separate :8080 server is needed and token rotation takes effect on
+    refresh. Fails loudly when the token is not configured."""
+    token = get_api_token()
+    if not token:
+        raise HTTPException(503, "KB_API_TOKEN 未配置（deploy/.env）")
+    body = "window.KB_API_TOKEN = " + json.dumps(token) + ";\n"
+    return Response(body, media_type="application/javascript",
+                    headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/v1/health")
@@ -742,7 +761,7 @@ def jobs(limit: int = Query(80, ge=1, le=300), offset: int = Query(0, ge=0), sta
 @app.post("/api/v1/jobs/{job_id}/retry")
 def retry_job(job_id: str):
     if not _store().retry_job(job_id):
-        raise HTTPException(404, "仅 failed 状态的任务可重试")
+        raise HTTPException(404, "仅 failed 且有文件路径的任务可重试（历史任务未记录文件路径，无法重试）")
     return {"ok": True, "job_id": job_id}
 
 
@@ -753,8 +772,15 @@ def retry_all_failed():
             UPDATE ingestion_jobs
             SET status='queued', stage='queued', next_retry_at=NULL, updated_at=now()
             WHERE status='failed'
+              AND relative_path IS NOT NULL AND relative_path <> ''
         """)
-        return {"ok": True, "retried": cur.rowcount}
+        retried = cur.rowcount
+        cur.execute("""SELECT count(*) AS n FROM ingestion_jobs
+                       WHERE status='failed'
+                         AND (relative_path IS NULL OR relative_path='')""")
+        skipped = int(cur.fetchone()["n"] or 0)
+        return {"ok": True, "retried": retried,
+                "skipped_no_path": skipped}
 
 
 # ---------------- Admin: v2 index build (contract Appendix) ----------------
@@ -874,6 +900,235 @@ def _active_recipe():
                  and isinstance(v, (int, float))}
     return recipe, overrides
 
+
+# ---------------- Retrieval result cache (owner direction 2026-12-24) ----------------
+# Same question + same recipe + same conditions + unchanged corpus:
+# reuse the previous evidence set instead of re-running BM25/Dense/
+# rerank.  Any change to recipe identity/params, models.yaml retrieval/
+# embedding/reranker/security config, mode conditions, index version or
+# corpus fingerprint is a different key and re-retrieves.  Conservative
+# by design: when the corpus fingerprint cannot be read, the cache is
+# bypassed entirely (re-retrieve, never guess).  Empty results and
+# failures are never cached.  In-memory only: an API restart clears it.
+# The rerank score cache in embedder.py remains as the second layer.
+_RETRIEVAL_CACHE_MAX = 128
+_RETRIEVAL_CACHE_TTL_SECONDS = 1800
+_retrieval_cache: "OrderedDict[str, dict]" = OrderedDict()
+_retrieval_cache_lock = threading.Lock()
+_retrieval_inflight: dict = {}
+
+
+def _normalize_question(question: str) -> str:
+    # NFKC folds full/half-width forms; whitespace runs collapse; case
+    # folds.  Punctuation is kept (conservative: a punctuation change
+    # that survives NFKC is a different question and re-retrieves).
+    return " ".join(unicodedata.normalize("NFKC", question or "")
+                    .split()).casefold()
+
+
+def _corpus_fingerprint(version: str, retriever) -> dict | None:
+    """Cheap aggregate over everything that can change the evidence
+    set: document add/delete/re-ingest (sha/current_version/status),
+    sensitivity changes, content-unit changes in this index version,
+    table objects, index-state pointer, and the Qdrant point count.
+    Returns None on any failure -> caller bypasses the cache."""
+    try:
+        with _store().connect() as c, c.cursor() as cur:
+            cur.execute("""
+                SELECT
+                  (SELECT count(*) FROM documents) AS doc_n,
+                  (SELECT coalesce(max(updated_at)::text, '')
+                     FROM documents) AS doc_max_updated,
+                  (SELECT coalesce(sum(hashtext(
+                       id::text || '|' || coalesce(sha256, '') || '|' ||
+                       sensitivity || '|' || status || '|' ||
+                       coalesce(current_version_id::text, ''))), 0)
+                     FROM documents) AS doc_hash,
+                  (SELECT count(*) FROM content_units
+                     WHERE index_version = %s) AS cu_n,
+                  (SELECT coalesce(sum(hashtext(
+                       id::text || '|' || coalesce(content_hash, ''))), 0)
+                     FROM content_units
+                     WHERE index_version = %s) AS cu_hash,
+                  (SELECT count(*) FROM tabular_objects) AS tab_n,
+                  (SELECT coalesce(sum(hashtext(
+                       id::text || '|' ||
+                       coalesce(document_version_id::text, ''))), 0)
+                     FROM tabular_objects) AS tab_hash,
+                  (SELECT coalesce(active_index_version, '') || '|' ||
+                          coalesce(previous_index_version, '')
+                     FROM index_state LIMIT 1) AS index_state
+            """, (version, version))
+            row = cur.fetchone()
+        fp = {k: str(v) for k, v in dict(row).items()}
+        fp["qdrant_points"] = str(retriever.vectors.count())
+        fp["collection"] = retriever.vectors.collection
+        return fp
+    except Exception:
+        log.exception("corpus fingerprint failed; retrieval cache bypassed")
+        return None
+
+
+def _retrieval_cache_key(retriever, recipe, version, *, mode, question,
+                         top_k, allowed_levels, extension, only_tables,
+                         security_mode):
+    corpus = _corpus_fingerprint(version, retriever)
+    if corpus is None:
+        return None
+    cfg = load_config()
+    recipe = recipe or {}
+    ext = None
+    if extension:
+        ext = extension.lower()
+        if not ext.startswith("."):
+            ext = "." + ext
+    payload = {
+        "question": _normalize_question(question),
+        "mode": mode,
+        "security_mode": security_mode,
+        "top_k_effective": min(max(1, top_k or retriever.final_n), 30),
+        "allowed_levels": sorted(allowed_levels) if allowed_levels else None,
+        "extension": ext,
+        "only_tables": bool(only_tables),
+        "index_version": version,
+        # Recipe identity is part of the key even when parameters are
+        # identical: trial start/end or baseline promotion re-retrieves
+        # once, keeping applied-question attribution unambiguous.
+        "recipe": {
+            "recipe_id": recipe.get("recipe_id"),
+            "version": recipe.get("version"),
+            "name": recipe.get("name"),
+            "lifecycle": recipe.get("lifecycle"),
+            "config": recipe.get("config") or {},
+            "components": recipe.get("components") or [],
+            "package_sha256": recipe.get("package_sha256"),
+        },
+        # Effective query-time parameters actually used by this
+        # Retriever (models.yaml merged with recipe overrides).
+        "effective_params": {
+            "dense_top_k": retriever.dense_k,
+            "bm25_top_k": retriever.bm25_k,
+            "rerank_top_n": retriever.rerank_n,
+            "final_context": retriever.final_n,
+            "rrf_k": retriever.rrf_k,
+            "max_per_doc_final": retriever.max_per_doc_final,
+            "pool_per_doc": retriever.pool_per_doc,
+            "passage_truncate_chars": retriever.passage_truncate,
+        },
+        # Raw config sections: a models.yaml edit outside the recipe
+        # (retrieval params, embedding/reranker model, security policy
+        # incl. cloud_allowed_levels / redact_pii / redact_terms)
+        # changes the key even before a restart applies it.
+        "config_retrieval": cfg.get("retrieval", {}),
+        "config_embedding": cfg.get("embedding", {}),
+        "config_reranker": cfg.get("reranker", {}),
+        "config_security": cfg.get("security", {}),
+        "embedder_model": retriever.embedder.model_name,
+        "reranker_model": retriever.reranker.model_name,
+        "reranker_enabled": retriever.reranker.enabled,
+        "corpus": corpus,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cached_retrieve(retriever, recipe, version, *, mode, question,
+                     top_k=None, allowed_levels=None, extension=None,
+                     only_tables=False, security_mode=None):
+    """Return (hits, cache_info).  On a hit, BM25/Dense/rerank are
+    skipped and the stored evidence set is returned verbatim (deep
+    copy; scores and order identical).  Concurrent identical requests
+    share one retrieval: followers wait for the leader, then hit."""
+    key = _retrieval_cache_key(
+        retriever, recipe, version, mode=mode, question=question,
+        top_k=top_k, allowed_levels=allowed_levels,
+        extension=extension, only_tables=only_tables,
+        security_mode=security_mode)
+    if key is None:
+        hits = retriever.search(question, top_k=top_k,
+                                allowed_levels=allowed_levels,
+                                extension=extension,
+                                only_tables=only_tables)
+        return hits, {"hit": False, "bypassed": True}
+    while True:
+        with _retrieval_cache_lock:
+            entry = _retrieval_cache.get(key)
+            now = time.monotonic()
+            if entry is not None and \
+                    now - entry["stored_at"] <= _RETRIEVAL_CACHE_TTL_SECONDS:
+                _retrieval_cache.move_to_end(key)
+                age = round(now - entry["stored_at"], 1)
+                hits = copy.deepcopy(entry["hits"])
+                trace = copy.deepcopy(entry["trace"]) or {}
+                trace["retrieval_cache"] = {"hit": True,
+                                            "age_seconds": age,
+                                            "key": key[:12]}
+                retriever.last_trace = trace
+                execution = copy.deepcopy(entry["execution"])
+                if isinstance(execution, dict):
+                    execution["retrieval_cache"] = {
+                        "hit": True, "age_seconds": age, "key": key[:12],
+                        "original_execution_id":
+                            execution.get("execution_id")}
+                    execution["execution_id"] = str(uuid.uuid4())
+                retriever.last_execution = execution
+                log.info("retrieval cache hit mode=%s age=%.1fs hits=%d",
+                         mode, age, len(hits))
+                return hits, {"hit": True, "age_seconds": age,
+                              "key": key[:12]}
+            if entry is not None:
+                del _retrieval_cache[key]  # expired
+            event = _retrieval_inflight.get(key)
+            if event is None:
+                event = threading.Event()
+                _retrieval_inflight[key] = event
+                break  # leader
+        # Follower: wait for the leader, then loop to hit (or become
+        # the new leader if the leader failed / returned empty).
+        if not event.wait(timeout=900):
+            log.warning("retrieval cache follower wait timed out; "
+                        "retrieving directly mode=%s", mode)
+            hits = retriever.search(question, top_k=top_k,
+                                    allowed_levels=allowed_levels,
+                                    extension=extension,
+                                    only_tables=only_tables)
+            return hits, {"hit": False, "bypassed": True,
+                          "reason": "follower_timeout"}
+    try:
+        hits = retriever.search(question, top_k=top_k,
+                                allowed_levels=allowed_levels,
+                                extension=extension,
+                                only_tables=only_tables)
+        if hits:  # empty results are never cached
+            with _retrieval_cache_lock:
+                now = time.monotonic()
+                expired = [k for k, e in _retrieval_cache.items()
+                           if now - e["stored_at"]
+                           > _RETRIEVAL_CACHE_TTL_SECONDS]
+                for k in expired:
+                    del _retrieval_cache[k]
+                _retrieval_cache[key] = {
+                    "stored_at": now,
+                    "hits": copy.deepcopy(hits),
+                    "trace": copy.deepcopy(
+                        getattr(retriever, "last_trace", None)),
+                    "execution": copy.deepcopy(
+                        getattr(retriever, "last_execution", None)),
+                }
+                _retrieval_cache.move_to_end(key)
+                while len(_retrieval_cache) > _RETRIEVAL_CACHE_MAX:
+                    _retrieval_cache.popitem(last=False)
+        return hits, {"hit": False, "key": key[:12]}
+    finally:
+        # Failures propagate and are never cached; followers wake and
+        # one of them retries as leader.
+        with _retrieval_cache_lock:
+            if _retrieval_inflight.get(key) is event:
+                del _retrieval_inflight[key]
+        event.set()
+
+
 # ---------------- Search, Citations & Chat ----------------
 @app.get("/api/v1/citations/{unit_id}")
 def get_citation(unit_id: str):
@@ -986,13 +1241,26 @@ def _search_impl(req: SearchRequest):
     _recipe, _overrides = _active_recipe()
     r = Retriever(version, overrides=_overrides)
     allowed = [req.sensitivity.upper()] if req.sensitivity else None
-    hits = r.search(
-        req.question,
-        top_k=req.top_k,
-        allowed_levels=allowed,
-        extension=req.extension,
-        only_tables=req.only_tables,
-    )
+    hits, _cache_info = _cached_retrieve(
+        r, _recipe, version, mode="quick", question=req.question,
+        top_k=req.top_k, allowed_levels=allowed,
+        extension=req.extension, only_tables=req.only_tables)
+    # Quick search must not present junk fragments as evidence.
+    # Basis: rerank mean3 < 0.05 is the calibrated extreme-low floor
+    # (M5-2 offline: 0 correctly-answered harmed); a fragment of
+    # <=8 chars (e.g. "无。", score 0.08) cannot carry evidence, so
+    # short+low (<0.20) is dropped too.  Only applied when a real
+    # rerank score exists (rrf fallback scores are ~0.01 by design).
+    # Deep QA evidence selection is unchanged.
+    def _junk(h):
+        s = h.get("rerank_score")
+        if s is None:
+            return False
+        s = float(s or 0)
+        return s < 0.05 or (len((h.get("text") or "").strip()) <= 8
+                            and s < 0.20)
+    _filtered = [h for h in hits if _junk(h)]
+    hits = [h for h in hits if not _junk(h)]
     trace_id = _save_trace("search", req.question, "success", version, hits,
                            plan=classify_query(req.question),
                            retrieval=getattr(r, "last_trace", None),
@@ -1004,6 +1272,8 @@ def _search_impl(req: SearchRequest):
         "index_version": version,
         "trace_id": trace_id,
         "trace": getattr(r, "last_trace", None),
+        "filtered_low_score": len(_filtered),
+        "retrieval_cache": _cache_info,
         "results": [
             {
                 "id": h["id"],
@@ -1126,28 +1396,62 @@ def chat(req: ChatRequest):
         note_query_end()
 
 
+def _no_model_block(req, hits, safe_hits, sec_audit, cfg):
+    """Return (answer, override) when evidence exists but no model may
+    read it, else None.  Covers strict-local with a cloud model and
+    standard mode where every hit is above cloud-allowed levels."""
+    if not hits or safe_hits:
+        return None
+    if not sec_audit.get("blocked_count"):
+        return None
+    top = max((float(h.get("rerank_score", h.get("rrf", 0)) or 0)
+               for h in hits), default=None)
+    strict = req.security_mode == "strict_local"
+    answer = no_local_model_answer(len(hits), top, cfg.get("name"),
+                                   strict_local=strict)
+    override = {"decision": "ABSTAIN", "label": "无本地模型",
+                "source": "no_local_model",
+                "reason": ("strict_local with cloud model; evidence "
+                           "retrieved but not sent" if strict else
+                           "all evidence above cloud-allowed levels; "
+                           "no local model")}
+    return answer, override
+
+
 def _chat_impl(req: ChatRequest):
+    if not model_availability()["deep_available"]:
+        raise HTTPException(409, "未配置可用模型（无本地模型、无已配置 Key 的云端模型），深度问答不可用，请使用快速检索或在设置页配置模型")
     _t0 = time.monotonic()
     version = _resolve_query_version(None)
     _recipe, _overrides = _active_recipe()
     r = Retriever(version, overrides=_overrides)
-    hits = r.search(req.question, top_k=req.top_k, extension=req.extension,
-                        allowed_levels=[req.sensitivity.upper()] if req.sensitivity else None)
-    llm, cfg = get_llm()
+    hits, _cache_info = _cached_retrieve(
+        r, _recipe, version, mode="deep", question=req.question,
+        top_k=req.top_k, extension=req.extension,
+        allowed_levels=[req.sensitivity.upper()] if req.sensitivity else None,
+        security_mode=req.security_mode)
+    llm, cfg = get_llm(security_mode=req.security_mode)
     safe_hits, sec_audit = apply_security_gate(hits, cfg, security_mode=req.security_mode)
     _signals, _gate = _signal_gate_for(req.question, hits, safe_hits,
                                         getattr(r, "last_execution", None))
-    llm_called = not _gate["forced_abstain"]
+    _blocked = _no_model_block(req, hits, safe_hits, sec_audit, cfg)
+    llm_called = not _gate["forced_abstain"] and _blocked is None
     try:
-        answer = (llm.chat(req.question, safe_hits) if llm_called
-                  else abstention_answer())
+        if _blocked is not None:
+            answer = _blocked[0]
+        else:
+            answer = (llm.chat(req.question, safe_hits) if llm_called
+                      else abstention_answer())
     except Exception as exc:  # noqa: BLE001
         answer = (f"（模型调用失败：{exc}）\n已检索到 {len(safe_hits)} 个允许发送的证据片段，"
                   f"可在“模型配置”页检查 Base URL / API Key / 模型名后重试。")
-    evidence = _pack_evidence(safe_hits, req.question, answer)
-    fact_assessment = _assess_facts(answer, safe_hits, hits)
-    decision = reconcile_decision(answer, _signals, _gate, fact_assessment,
-                                  llm_called=llm_called)
+    # Evidence is shown locally even when it may not leave the machine.
+    _shown_hits = hits if _blocked is not None else safe_hits
+    evidence = _pack_evidence(_shown_hits, req.question, answer)
+    fact_assessment = _assess_facts(answer, _shown_hits, hits)
+    decision = reconcile_decision(
+        answer, _signals, _gate, fact_assessment, llm_called=llm_called,
+        override=_blocked[1] if _blocked else None)
     fact_assessment["decision"] = decision
     chat_id = _store().save_chat(req.question, answer, evidence, cfg["name"], security_mode=req.security_mode, fact_assessment=fact_assessment)
     model_failed = answer.startswith("（模型调用失败")
@@ -1177,6 +1481,7 @@ def _chat_impl(req: ChatRequest):
         "model": cfg["name"],
         "security_audit": sec_audit,
         "index_version": version,
+        "retrieval_cache": _cache_info,
         # Contract item 10 (child A): llm.chat sets last_truncated on 8192 truncation.
         "truncated": bool(getattr(llm, "last_truncated", False)),
     }
@@ -1224,6 +1529,8 @@ async def chat_stream(req: ChatRequest, request: Request):
     cancel event; the producer thread stops between stages/tokens,
     closes the upstream LLM stream (httpx response closed via generator
     close), and writes exactly one Trace with status=cancelled."""
+    if not model_availability()["deep_available"]:
+        raise HTTPException(409, "未配置可用模型（无本地模型、无已配置 Key 的云端模型），深度问答不可用，请使用快速检索或在设置页配置模型")
     version = _resolve_query_version(None)
     import asyncio
     import queue as _queue
@@ -1237,6 +1544,7 @@ async def chat_stream(req: ChatRequest, request: Request):
         note_query_start()
         _t0 = time.monotonic()
         hits, safe_hits, sec_audit, evidence = [], [], {}, []
+        _cache_info = {"hit": False}
         plan = None; r = None; llm = None; cfg = {}
         partial = ""
         finalized = False
@@ -1265,36 +1573,47 @@ async def chat_stream(req: ChatRequest, request: Request):
             r = Retriever(version, overrides=_overrides)
             emit({"stage": "retrieve",
                   "message": "正在执行混合检索（BM25 + BGE-M3 + Cross-Encoder 重排）…"})
-            hits = r.search(req.question, top_k=req.top_k, extension=req.extension,
-                        allowed_levels=[req.sensitivity.upper()] if req.sensitivity else None)
+            hits, _cache_info = _cached_retrieve(
+                r, _recipe, version, mode="deep", question=req.question,
+                top_k=req.top_k, extension=req.extension,
+                allowed_levels=[req.sensitivity.upper()] if req.sensitivity else None,
+                security_mode=req.security_mode)
             if cancel.is_set():
                 finalize_cancelled(); return
-            llm, cfg = get_llm()
+            llm, cfg = get_llm(security_mode=req.security_mode)
             safe_hits, sec_audit = apply_security_gate(
                 hits, cfg, security_mode=req.security_mode)
             if sec_audit.get("blocked_count", 0) > 0:
                 emit({"stage": "security",
                       "message": f"安全闸门已拦截 {sec_audit['blocked_count']} 条受保护证据（保留 {len(safe_hits)} 条可出站证据）",
                       "security_audit": sec_audit})
-            evidence = _pack_evidence(safe_hits, req.question)
+            _blocked = _no_model_block(req, hits, safe_hits, sec_audit, cfg)
+            evidence = _pack_evidence(
+                hits if _blocked is not None else safe_hits, req.question)
             emit({"stage": "evidence",
-                  "message": f"已整理 {len(evidence)} 条可溯源证据，正在连接 {cfg['name']}…",
-                  "evidence": evidence, "security_audit": sec_audit})
+                  "message": (f"已检索到 {len(evidence)} 条证据，但无本地模型可生成回答"
+                              if _blocked is not None else
+                              f"已整理 {len(evidence)} 条可溯源证据，正在连接 {cfg['name']}…"),
+                  "evidence": evidence, "security_audit": sec_audit,
+                  "retrieval_cache": _cache_info})
             if cancel.is_set():
                 finalize_cancelled(); return
             _signals, _gate = _signal_gate_for(
                 req.question, hits, safe_hits,
                 getattr(r, "last_execution", None))
-            llm_called = not _gate["forced_abstain"]
+            llm_called = not _gate["forced_abstain"] and _blocked is None
             emit({"stage": "llm", "message": f"正在调用 {cfg['name']} 生成回答…"
-                  if llm_called else "候选证据相关性极低，按拒答校准门禁直接拒答…"})
+                  if llm_called else
+                  "无本地模型，未调用云端模型…" if _blocked is not None else
+                  "候选证据相关性极低，按拒答校准门禁直接拒答…"})
             chunks: list[str] = []
             last_reported_reasoning = 0
             truncated = False
             answer = ""
             try:
                 if not llm_called:
-                    answer = abstention_answer()
+                    answer = _blocked[0] if _blocked is not None \
+                        else abstention_answer()
                     emit({"stage": "token", "delta": answer})
                     raise _GateAbstain
                 stream_fn = getattr(llm, "stream_events", None)
@@ -1345,11 +1664,13 @@ async def chat_stream(req: ChatRequest, request: Request):
                     finalize_cancelled(); return
                 answer = (f"（模型调用失败：{exc}）\n已检索到 {len(evidence)} 个证据片段，"
                           f"请在“模型配置”页检查配置后重试。")
-            evidence = _pack_evidence(safe_hits, req.question, answer)
-            fact_assessment = _assess_facts(answer, safe_hits, hits)
-            decision = reconcile_decision(answer, _signals, _gate,
-                                          fact_assessment,
-                                          llm_called=llm_called)
+            _shown_hits = hits if _blocked is not None else safe_hits
+            evidence = _pack_evidence(_shown_hits, req.question, answer)
+            fact_assessment = _assess_facts(answer, _shown_hits, hits)
+            decision = reconcile_decision(
+                answer, _signals, _gate, fact_assessment,
+                llm_called=llm_called,
+                override=_blocked[1] if _blocked else None)
             fact_assessment["decision"] = decision
             chat_id = _store().save_chat(req.question, answer, evidence,
                                          cfg["name"], security_mode=req.security_mode,
@@ -1374,6 +1695,7 @@ async def chat_stream(req: ChatRequest, request: Request):
                   "fact_assessment": fact_assessment, "decision": decision,
                   "evidence": evidence, "model": cfg["name"],
                   "security_audit": sec_audit, "truncated": truncated,
+                  "retrieval_cache": _cache_info,
                   "index_version": version,
                   "duration_ms": int((time.monotonic() - _t0) * 1000)})
         except Exception as exc:  # noqa: BLE001
@@ -1449,9 +1771,11 @@ def document_associations(doc_id: str,
 def models():
     cfg = load_config()
     llm_cfg = get_llm_config(cfg)
+    avail = model_availability(cfg)
     return {
         "active": llm_cfg["key"],
-        "is_local_active": is_local_endpoint(llm_cfg),
+        "is_local_active": avail["active_kind"] == "local",
+        "availability": avail,
         "temperature": llm_cfg["temperature"],
         "max_tokens": llm_cfg["max_tokens"],
         "timeout_seconds": llm_cfg["timeout"],
@@ -1464,8 +1788,42 @@ def models():
 
 @app.post("/api/v1/models/save")
 def models_save(req: ModelSaveRequest):
-    saved = save_llm_config(req.active, req.provider, params=req.params)
+    try:
+        saved = save_llm_config(req.active, req.provider, params=req.params, set_active=bool((req.provider or {}).get("set_active", False)))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     return {"ok": True, "config": {**saved, "providers": mask_providers(saved["providers"]), "api_key": ""}}
+
+
+@app.post("/api/v1/models/providers")
+def models_create_provider(req: ModelSaveRequest):
+    try:
+        saved = create_provider(req.provider or {}, params=req.params,
+                                set_active=bool((req.provider or {}).get("set_active", False)))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "created_key": saved.get("created_key"),
+            "config": {**saved, "providers": mask_providers(saved["providers"]), "api_key": ""}}
+
+
+@app.delete("/api/v1/models/providers/{key}")
+def models_delete_provider(key: str):
+    try:
+        saved = delete_provider(key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True,
+            "config": {**saved, "providers": mask_providers(saved["providers"]), "api_key": ""}}
+
+
+@app.post("/api/v1/models/active")
+def models_set_active(req: ModelSaveRequest):
+    try:
+        saved = set_active_provider(req.active)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True,
+            "config": {**saved, "providers": mask_providers(saved["providers"]), "api_key": ""}}
 
 
 @app.post("/api/v1/models/security")
@@ -1664,7 +2022,9 @@ def recipe_manual_create(req: ManualRecipeRequest):
                          cfg.get("retrieval", {})))
 
 
-_PROVIDER_DISPLAY = {"custom": "Custom", "mock": "Mock"}
+_PROVIDER_DISPLAY = {"deepseek": "DeepSeek", "nvidia": "NVIDIA",
+                     "custom": "Azure", "openai": "OpenAI",
+                     "ollama": "Ollama"}
 
 
 def _ai_providers(cfg):
@@ -1781,7 +2141,7 @@ def recipe_delete(recipe_id: str, version: str | None = None):
 # ---------------- History ----------------
 def _decision_of(answer):
     a=str(answer or "")
-    for k in ("充分回答","部分回答","不足拒答"):
+    for k in ("充分回答","部分回答","不足拒答","无本地模型"):
         if f"【决策：{k}】" in a[:200]: return k
     return None
 
@@ -1797,7 +2157,8 @@ def history(limit: int = Query(100, ge=1, le=500), q: str = "",
         dec_case = ("CASE WHEN left(cm.answer,200) LIKE '%%【决策：充分回答】%%'"
                     " THEN '充分回答' WHEN left(cm.answer,200) LIKE '%%【决策：部分回答】%%'"
                     " THEN '部分回答' WHEN left(cm.answer,200) LIKE '%%【决策：不足拒答】%%'"
-                    " THEN '不足拒答' ELSE '未声明' END")
+                    " THEN '不足拒答' WHEN left(cm.answer,200) LIKE '%%【决策：无本地模型】%%'"
+                    " THEN '无本地模型' ELSE '未声明' END")
         where, params = ["1=1"], []
         if q.strip():
             where.append("(cm.question ILIKE %s OR cm.answer ILIKE %s)")
@@ -1956,7 +2317,7 @@ class SystemBackupRequest(BaseModel):
 def admin_backup(req: SystemBackupRequest | None = None):
     """Independent manual backup (green button): pg_dump + Qdrant
     snapshots + config copies, verified, deletes nothing.
-    backup_dir: owner-chosen absolute folder; default D:\\KnowBaseBackups."""
+    backup_dir: owner-chosen absolute folder; default D:\\KnowBaseBackup."""
     from .system_admin import AdminBusy, AdminError, run_backup
     try:
         return run_backup(_store(), QdrantClient(

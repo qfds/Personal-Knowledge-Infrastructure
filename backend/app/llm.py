@@ -1,10 +1,12 @@
 """Pluggable LLM gateway (OpenAI-compatible) + mock mode + L1/L2/L3 security gate."""
 from __future__ import annotations
 import hashlib
+import ipaddress
 import json
 import math
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Iterator
 from urllib.parse import urlparse
@@ -24,7 +26,7 @@ SYSTEM_PROMPT = """你是个人知识库助手。只使用下面提供的证据�
 0a. 用户问题在提示词开头以【用户问题】标明，末尾再次重复。主题式短问（如“Windows各个版本的区别”）是明确问题，不得以“未提出具体问题”为由拒答；按证据能确认的范围充分或部分回答。
 0. 回答第一行必须声明决策，三选一：【决策：充分回答】/【决策：部分回答】/【决策：不足拒答】。
 1. 每个关键事实用 [证据N] 标注（N 对应片段编号）。
-2. 证据分三档处理（诚实部分回答口径，2026-12-23 决策）：
+2. 证据分三档处理（诚实部分回答口径，老板 2026-12-23 决策）：
    - 充分：证据能确认主要所问，直接回答，声明充分回答。
    - 部分：证据只能确认主要所问的一部分时，声明部分回答，只回答证据能确认的部分（须是主要所问之一，且有原文直接支持或可复算推导），并另起一行以“尚待补充材料确认：”列明未确认的部分。不得把主题相关但不能证明所问限定的材料写成答案，不得冒充完整回答。
    - 不足：主要所问无法确认（只有背景、定义、相邻条文或主题相关材料）时，声明不足拒答，明确说“知识库中没有足够材料”，不得用相关材料拼凑答案。
@@ -75,14 +77,102 @@ PII_PATTERNS = [
 ]
 
 
+_LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "169.254.0.0/16", "100.64.0.0/10",
+    "::1/128", "fc00::/7", "fe80::/10",
+))
+
+
 def is_local_endpoint(llm_cfg: dict) -> bool:
+    """Local = explicit local flag, loopback, private/LAN IP, *.local.
+
+    Conservative: public IPs and ordinary DNS names are cloud. DNS is
+    never resolved for this decision (no rebinding surprises). An
+    explicit local=False overrides host detection; local=True is the
+    user's explicit marking for a LAN hostname.
+    """
     if llm_cfg.get("key") == "mock":
         return True
     base_url = str(llm_cfg.get("base_url") or "").strip()
     if not base_url:
         return True
-    host = (urlparse(base_url).hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1", "host.docker.internal")
+    if llm_cfg.get("local") is True:
+        return True
+    if llm_cfg.get("local") is False:
+        return False
+    host = (urlparse(base_url).hostname or "").lower().rstrip(".")
+    if host in ("localhost", "host.docker.internal") or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in _LOCAL_NETWORKS)
+
+
+def provider_kind(key: str, entry: dict) -> str:
+    """mock | local | cloud | unusable (cloud endpoint without key)."""
+    entry = entry or {}
+    base_url = str(entry.get("base_url") or "").strip()
+    if key == "mock" or not base_url:
+        return "mock"
+    cfg = dict(entry); cfg["key"] = key
+    if is_local_endpoint(cfg):
+        return "local"
+    return "cloud" if str(entry.get("api_key") or "").strip() else "unusable"
+
+
+def model_availability(cfg: dict | None = None) -> dict:
+    cfg = cfg or load_config()
+    llm = cfg.get("llm", {}) or {}
+    providers = llm.get("providers", {}) or {}
+    local = [k for k, v in providers.items() if provider_kind(k, v) == "local"]
+    cloud = [k for k, v in providers.items() if provider_kind(k, v) == "cloud"]
+    return {
+        "has_local_model": bool(local),
+        "has_cloud_model": bool(cloud),
+        "deep_available": bool(local or cloud),
+        "local_providers": local,
+        "cloud_providers": cloud,
+        "active": llm.get("active", "mock"),
+        "active_kind": provider_kind(llm.get("active", "mock"),
+                                     providers.get(llm.get("active", "mock"), {})),
+    }
+
+
+def _provider_llm_config(cfg: dict, key: str) -> dict:
+    base = get_llm_config(cfg)
+    entry = (cfg.get("llm", {}).get("providers", {}) or {}).get(key, {}) or {}
+    base.update({
+        "key": key,
+        "name": entry.get("name", key),
+        "base_url": str(entry.get("base_url", "") or ""),
+        "api_key": str(entry.get("api_key", "") or ""),
+        "model": str(entry.get("model", key) or key),
+        "local": entry.get("local"),
+    })
+    return base
+
+
+def select_llm_config(cfg: dict, security_mode: str = "standard") -> dict | None:
+    """Pick the model that may answer under this security mode.
+
+    strict_local -> local provider only (active first). standard ->
+    active if usable, else first cloud, else first local. None when
+    no usable model exists (Mock does not count).
+    """
+    avail = model_availability(cfg)
+    active = avail["active"]
+    if security_mode == "strict_local":
+        order = ([active] if active in avail["local_providers"] else []) + \
+            [k for k in avail["local_providers"] if k != active]
+    else:
+        usable = avail["cloud_providers"] + avail["local_providers"]
+        order = ([active] if active in usable else []) + \
+            [k for k in avail["cloud_providers"] if k != active] + \
+            [k for k in avail["local_providers"] if k != active]
+    return _provider_llm_config(cfg, order[0]) if order else None
 
 
 def redact_text(text: str, extra_terms=()) -> tuple[str, int]:
@@ -354,9 +444,9 @@ def _extract_content(message: dict) -> str:
 
 
 # Adapter: output-token parameter name differs by provider/model generation.
-# Some hosted endpoints reject `max_tokens` with
+# Azure OpenAI and OpenAI gpt-5+/o-series reject `max_tokens` with
 # 400 unsupported_parameter and require `max_completion_tokens`; most other
-# Other OpenAI-compatible providers use `max_tokens`.
+# OpenAI-compatible providers (DeepSeek, NVIDIA NIM, Ollama) use `max_tokens`.
 _COMPLETION_TOKENS_HOSTS = ("azure.com", "openai.com")
 _COMPLETION_TOKENS_MODEL = re.compile(r"^(gpt-([5-9]|\d{2,})|o[1-9])\b", re.I)
 
@@ -408,7 +498,7 @@ class OpenAICompatibleLLM:
             self._token_param(): max_tokens,
             "stream": stream,
         }
-        # Adapter: max_completion_tokens-generation models (some hosted
+        # Adapter: max_completion_tokens-generation models (Azure/OpenAI
         # gpt-5+/o-series) accept only the default temperature; sending any
         # other value is a 400 unsupported_value. Omit it for those models.
         if self._token_param() == "max_tokens" and not self._drop_temperature:
@@ -416,10 +506,10 @@ class OpenAICompatibleLLM:
         return body
 
     def _headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.cfg['api_key']}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if str(self.cfg.get("api_key") or "").strip():
+            headers["Authorization"] = f"Bearer {self.cfg['api_key']}"
+        return headers
 
     def _url(self) -> str:
         return self.cfg["base_url"].rstrip("/") + "/chat/completions"
@@ -725,11 +815,12 @@ class OpenAICompatibleLLM:
         return f"连接成功（{dt:.1f}s），模型 {self.cfg['model']} 返回：{text[:200]}"
 
 
-def get_llm(cfg: dict | None = None):
-    llm = get_llm_config(cfg or load_config())
-    if llm["key"] == "mock" or not llm["base_url"] or not llm.get("api_key"):
-        return MockLLM(), llm
-    return OpenAICompatibleLLM(llm), llm
+def get_llm(cfg: dict | None = None, security_mode: str = "standard"):
+    cfg = cfg or load_config()
+    selected = select_llm_config(cfg, security_mode)
+    if selected is None:
+        return MockLLM(), get_llm_config(cfg)
+    return OpenAICompatibleLLM(selected), selected
 
 
 def mask_providers(providers: dict) -> dict:
@@ -738,6 +829,9 @@ def mask_providers(providers: dict) -> dict:
         entry = dict(v)
         raw_key = str(entry.pop("api_key", "") or "")
         entry["has_api_key"] = bool(raw_key)
+        entry["kind"] = provider_kind(k, v)
+        entry["is_local"] = entry["kind"] == "local"
+        entry["deletable"] = bool(v.get("created_by_ui"))
         if len(raw_key) > 8:
             entry["api_key_masked"] = raw_key[:4] + "****" + raw_key[-4:]
         elif raw_key:
@@ -748,14 +842,33 @@ def mask_providers(providers: dict) -> dict:
     return masked
 
 
-def save_llm_config(active: str, provider: dict, params: dict | None = None) -> dict:
+def _norm_provider_name(name) -> str:
+    """Display-name comparison key: NFKC + whitespace collapse + casefold."""
+    return " ".join(unicodedata.normalize("NFKC", str(name or "")).split()).casefold()
+
+
+def _check_duplicate_provider_name(providers: dict, name, exclude_key=None):
+    norm = _norm_provider_name(name)
+    if not norm:
+        return
+    for k, v in (providers or {}).items():
+        if exclude_key is not None and k == exclude_key:
+            continue
+        if _norm_provider_name((v or {}).get("name") or k) == norm:
+            raise ValueError(f"显示名称「{str(name).strip()}」与现有供应商重名，请改名后再保存")
+
+
+def save_llm_config(active: str, provider: dict, params: dict | None = None, set_active: bool = False) -> dict:
     cfg = load_config()
     providers = cfg.setdefault("llm", {}).setdefault("providers", {})
+    if "name" in provider:
+        _check_duplicate_provider_name(providers, provider.get("name"), exclude_key=active)
     entry = providers.setdefault(active, {})
-    for key in ("name", "base_url", "api_key", "model"):
+    for key in ("name", "base_url", "api_key", "model", "local"):
         if key in provider:
             entry[key] = provider[key]
-    cfg["llm"]["active"] = active
+    if set_active:
+        cfg["llm"]["active"] = active
     if params:
         if "temperature" in params:
             cfg["llm"]["temperature"] = float(params["temperature"])
@@ -763,6 +876,73 @@ def save_llm_config(active: str, provider: dict, params: dict | None = None) -> 
             cfg["llm"]["max_tokens"] = int(params["max_tokens"])
         if "timeout_seconds" in params:
             cfg["llm"]["timeout_seconds"] = int(params["timeout_seconds"])
+    _write_yaml(cfg, CONFIG_PATH)
+    return get_llm_config(cfg)
+
+
+def create_provider(provider: dict, params: dict | None = None,
+                    set_active: bool = False) -> dict:
+    """Create a user-defined provider (test-before-save is the caller's
+    job, same as editing). Returns get_llm_config with new key in
+    ``created_key``. Existing providers are never touched."""
+    name = str(provider.get("name") or "").strip()
+    base_url = str(provider.get("base_url") or "").strip()
+    model = str(provider.get("model") or "").strip()
+    if not name or not base_url or not model:
+        raise ValueError("名称、Base URL、模型名称必填")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Base URL 必须是 http(s):// 开头的完整地址")
+    cfg = load_config()
+    providers = cfg.setdefault("llm", {}).setdefault("providers", {})
+    _check_duplicate_provider_name(providers, name)
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or ("local-model" if provider.get("local") else "provider")
+    key, n = slug, 2
+    while key in providers:
+        key = f"{slug}-{n}"; n += 1
+    entry = {"name": name, "base_url": base_url, "model": model,
+             "api_key": str(provider.get("api_key") or ""),
+             "created_by_ui": True}
+    if "local" in provider:
+        entry["local"] = bool(provider["local"])
+    if provider_kind(key, entry) == "unusable":
+        raise ValueError("云端端点必须填写 API Key（本地端点可留空）")
+    providers[key] = entry
+    if set_active:
+        cfg["llm"]["active"] = key
+    if params:
+        if "temperature" in params:
+            cfg["llm"]["temperature"] = float(params["temperature"])
+        if "max_tokens" in params:
+            cfg["llm"]["max_tokens"] = int(params["max_tokens"])
+        if "timeout_seconds" in params:
+            cfg["llm"]["timeout_seconds"] = int(params["timeout_seconds"])
+    _write_yaml(cfg, CONFIG_PATH)
+    out = get_llm_config(cfg); out["created_key"] = key
+    return out
+
+
+def delete_provider(key: str) -> dict:
+    cfg = load_config()
+    providers = cfg.get("llm", {}).get("providers", {}) or {}
+    entry = providers.get(key)
+    if entry is None:
+        raise ValueError("供应商不存在")
+    if not entry.get("created_by_ui"):
+        raise ValueError("内置供应商不可删除")
+    if cfg.get("llm", {}).get("active") == key:
+        raise ValueError("当前启用的供应商不可删除，请先切换到其他供应商")
+    del providers[key]
+    _write_yaml(cfg, CONFIG_PATH)
+    return get_llm_config(cfg)
+
+
+def set_active_provider(key: str) -> dict:
+    cfg = load_config()
+    providers = cfg.get("llm", {}).get("providers", {}) or {}
+    if key not in providers:
+        raise ValueError("供应商不存在")
+    cfg.setdefault("llm", {})["active"] = key
     _write_yaml(cfg, CONFIG_PATH)
     return get_llm_config(cfg)
 
@@ -796,9 +976,13 @@ def test_candidate(active: str, provider: dict, params: dict | None = None) -> s
     Raises RuntimeError with the failure reason; returns success message.
     """
     cfg = load_config()
-    saved = (cfg.get("llm", {}).get("providers", {}) or {}).get(active, {}) or {}
+    _all_providers = cfg.get("llm", {}).get("providers", {}) or {}
+    if provider.get("name"):
+        _check_duplicate_provider_name(_all_providers, provider.get("name"),
+                                       exclude_key=None if active == "__new__" else active)
+    saved = _all_providers.get(active, {}) or {}
     merged = dict(saved)
-    for key in ("name", "base_url", "model"):
+    for key in ("name", "base_url", "model", "local"):
         if provider.get(key):
             merged[key] = provider[key]
     if provider.get("api_key"):
@@ -810,6 +994,7 @@ def test_candidate(active: str, provider: dict, params: dict | None = None) -> s
         "base_url": str(merged.get("base_url", "") or ""),
         "api_key": str(merged.get("api_key", "") or ""),
         "model": str(merged.get("model", active) or active),
+        "local": merged.get("local"),
     })
     if params:
         if "temperature" in params:
@@ -818,6 +1003,8 @@ def test_candidate(active: str, provider: dict, params: dict | None = None) -> s
             llm_cfg["max_tokens"] = int(params["max_tokens"])
         if "timeout_seconds" in params:
             llm_cfg["timeout"] = int(params["timeout_seconds"])
-    if active == "mock" or not llm_cfg["base_url"] or not llm_cfg["api_key"]:
+    if active == "mock" or not llm_cfg["base_url"]:
         return "Mock 模式：无需外部模型，本地离线联调有效。"
+    if not llm_cfg["api_key"] and not is_local_endpoint(llm_cfg):
+        raise RuntimeError("云端端点必须填写 API Key（本地端点可留空）")
     return OpenAICompatibleLLM(llm_cfg).test()

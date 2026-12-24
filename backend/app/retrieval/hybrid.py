@@ -377,8 +377,17 @@ class Retriever:
                     capture_limit=self.capture_limit))
             fused = table_hits
         else:
-            raw_dense = self._dense(query, allowed_levels=allowed_levels, extension=extension)
-            dense = self._fill_texts(raw_dense)
+            # BM25 (PostgreSQL) runs concurrently with dense encode+
+            # vector search (CPU): independent inputs, same outputs,
+            # saves the BM25 wall time on every query.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as _ex:
+                _bm25_fut = _ex.submit(self._bm25, query,
+                                       allowed_levels=allowed_levels,
+                                       extension=extension)
+                raw_dense = self._dense(query, allowed_levels=allowed_levels, extension=extension)
+                dense = self._fill_texts(raw_dense)
+                bm25 = _bm25_fut.result()
             dense_count = len(dense)
             dense_rank_of = {r.get("id"): i + 1 for i, r in enumerate(dense)}
             # Dense actual top-k is dense_top_k*4 (recorded, not corrected).
@@ -394,7 +403,6 @@ class Retriever:
                         "dropped_fill_texts": len(raw_dense) - len(dense),
                         "actual_multiplier": 4},
                 capture_limit=self.capture_limit))
-            bm25 = self._bm25(query, allowed_levels=allowed_levels, extension=extension)
             bm25_count = len(bm25)
             bm25_rank_of = {r.get("id"): i + 1 for i, r in enumerate(bm25)}
             capture("bm25", lambda: tc.build_layer(

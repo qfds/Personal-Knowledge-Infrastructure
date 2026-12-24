@@ -51,9 +51,19 @@ the current `main` branch.
 - **System management**: independent backup (choosable location,
   SHA-256 manifest), restore (including manually specified backup
   packages) and reset.
+- **Model providers**: add your own OpenAI-compatible providers in
+  Settings, with presets (DeepSeek / NVIDIA NIM / Azure / Google AI
+  Studio / local model such as Ollama). The cloud-egress toggle follows
+  what is configured: with a local model it can be switched off
+  (local-only answering); cloud-only setups lock it on; with no model
+  at all, deep QA is disabled and only quick search remains. Mock is a
+  test-only fake model, folded under Advanced / test.
+- **Retrieval cache**: repeating the same question under the same
+  retrieval scheme and corpus reuses the previous evidence set; any
+  scheme, corpus, filter or security-policy change re-retrieves.
 - **UI**: overview / QA / documents / tasks / history analysis /
   scheme evolution / settings; Chinese/English toggle; desktop, tablet
-  and phone layouts.
+  and phone layouts. The Web UI is served by the API on port 8000.
 
 ## Architecture
 
@@ -87,7 +97,8 @@ Requirements: Windows with WSL2 (or Linux), Docker, Python 3.11+.
    (PostgreSQL on `127.0.0.1:5432`, Qdrant on `127.0.0.1:6333`).
 3. Install backend dependencies: `pip install -r backend/requirements.txt`
 4. Start everything: `start_all.bat` (Windows) — API on port 8000,
-   Web UI on `http://127.0.0.1:8080`.
+   Web UI served by the API itself on `http://127.0.0.1:8000`
+   (single port; no separate static server).
 5. Open the settings page and configure your own OpenAI-compatible
    model endpoint, model name and API key. The shipped template
    defaults to an offline mock provider; no endpoint or key is bundled.

@@ -1011,6 +1011,8 @@ class Store:
                 VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
                 ON CONFLICT (id) DO UPDATE SET
                   document_id = COALESCE(EXCLUDED.document_id, ingestion_jobs.document_id),
+                  source_root = COALESCE(NULLIF(EXCLUDED.source_root, ''), ingestion_jobs.source_root),
+                  relative_path = COALESCE(NULLIF(EXCLUDED.relative_path, ''), ingestion_jobs.relative_path),
                   stage = EXCLUDED.stage,
                   status = EXCLUDED.status,
                   attempts = CASE WHEN EXCLUDED.status = 'failed' THEN ingestion_jobs.attempts + 1 ELSE ingestion_jobs.attempts END,
@@ -1026,6 +1028,7 @@ class Store:
                 UPDATE ingestion_jobs
                 SET status = 'queued', stage = 'queued', next_retry_at = NULL, updated_at = now()
                 WHERE id = %s AND status = 'failed'
+                  AND relative_path IS NOT NULL AND relative_path <> ''
                 RETURNING id
             """, (job_id,))
             return cur.fetchone() is not None
