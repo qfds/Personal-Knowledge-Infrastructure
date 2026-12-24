@@ -831,7 +831,7 @@ def mask_providers(providers: dict) -> dict:
         entry["has_api_key"] = bool(raw_key)
         entry["kind"] = provider_kind(k, v)
         entry["is_local"] = entry["kind"] == "local"
-        entry["deletable"] = bool(v.get("created_by_ui"))
+        entry["deletable"] = k != "mock"
         if len(raw_key) > 8:
             entry["api_key_masked"] = raw_key[:4] + "****" + raw_key[-4:]
         elif raw_key:
@@ -923,18 +923,42 @@ def create_provider(provider: dict, params: dict | None = None,
 
 
 def delete_provider(key: str) -> dict:
+    """Delete any provider except Mock (kept for testing).
+
+    Built-in and currently-active providers are deletable (owner
+    decision 2026-12-24); deleted built-ins can be re-added from the
+    presets. If the active provider is deleted (or active already
+    dangles), active moves to the next usable provider (cloud first,
+    then local, config order); with none usable it falls back to
+    Mock, which model_availability reports as no usable model
+    (deep Q&A disabled, quick search only) instead of leaving a
+    dangling active pointer.
+    """
     cfg = load_config()
-    providers = cfg.get("llm", {}).get("providers", {}) or {}
-    entry = providers.get(key)
-    if entry is None:
+    llm = cfg.setdefault("llm", {})
+    providers = llm.setdefault("providers", {})
+    if key == "mock":
+        raise ValueError("Mock 是测试用假模型，保留不可删除")
+    if key not in providers:
         raise ValueError("供应商不存在")
-    if not entry.get("created_by_ui"):
-        raise ValueError("内置供应商不可删除")
-    if cfg.get("llm", {}).get("active") == key:
-        raise ValueError("当前启用的供应商不可删除，请先切换到其他供应商")
+    was_active = llm.get("active") == key
     del providers[key]
+    if was_active or llm.get("active") not in providers:
+        avail = model_availability(cfg)
+        usable = avail["cloud_providers"] + avail["local_providers"]
+        if usable:
+            llm["active"] = usable[0]
+        else:
+            providers.setdefault("mock", {"name": "Mock（测试用）",
+                                          "base_url": "", "model": "mock"})
+            llm["active"] = "mock"
     _write_yaml(cfg, CONFIG_PATH)
-    return get_llm_config(cfg)
+    out = get_llm_config(cfg)
+    out["deleted_key"] = key
+    out["was_active"] = was_active
+    out["new_active"] = llm.get("active")
+    out["availability"] = model_availability(cfg)
+    return out
 
 
 def set_active_provider(key: str) -> dict:
