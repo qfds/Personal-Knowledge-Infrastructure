@@ -77,6 +77,16 @@ def parse_pptx(path: str | Path) -> ParsedDocument:
             t_idx = len(result.tables)
             result.tables.append(tbl)
             preview = " | ".join(tbl.columns) + "\n" + "\n".join(" | ".join(r) for r in tbl.rows[:20])
+            tbl_meta: dict = {"table_index": t_idx, "row_count": len(tbl.rows)}
+            if len(tbl.rows) > 20:
+                # Preview cap only: TabularObject.rows keeps every row, so
+                # this is NOT data loss and does NOT mark the document
+                # truncated/PARTIAL; it is recorded here so the preview
+                # limit is explicit instead of silent.
+                tbl_meta["preview_truncated"] = True
+                tbl_meta["preview_rows_kept"] = 20
+                tbl_meta["preview_rows_total"] = len(tbl.rows)
+                tbl_meta["preview_first_dropped_index"] = 20
             result.units.append(ContentUnit(
                 unit_type="table",
                 ordinal=ordinal,
@@ -86,7 +96,7 @@ def parse_pptx(path: str | Path) -> ParsedDocument:
                 section=slide_label,
                 cell_range=tbl.cell_range,
                 parent_ordinal=slide_ord,
-                metadata={"table_index": t_idx, "row_count": len(tbl.rows)},
+                metadata=tbl_meta,
             ))
             ordinal += 1
 

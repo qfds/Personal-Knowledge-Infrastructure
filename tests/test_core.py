@@ -38,10 +38,10 @@ class CoreTests(unittest.TestCase):
     def test_security_gate_and_redaction(self):
         hits = [
             {"id": "1", "text": "公开资料内容", "payload": {"sensitivity": "L1"}},
-            {"id": "2", "text": "联系人张三 13812345678 邮箱 a@b.com", "payload": {"sensitivity": "L2"}},
+            {"id": "2", "text": "联系人张三 13800000000 邮箱 a@b.com", "payload": {"sensitivity": "L2"}},
             {"id": "3", "text": "机密合同报价", "payload": {"sensitivity": "L3"}},
         ]
-        cloud_cfg = {"key": "deepseek", "base_url": "https://api.deepseek.com/v1"}
+        cloud_cfg = {"key": "custom", "base_url": "https://api.example.com/v1"}
         kept, audit = apply_security_gate(hits, cloud_cfg, security_mode="standard")
         self.assertEqual([x["id"] for x in kept], ["1", "2"])
         self.assertEqual(audit["blocked_count"], 1)
@@ -54,16 +54,16 @@ class CoreTests(unittest.TestCase):
         kept_local, _ = apply_security_gate(hits, local_cfg, security_mode="standard")
         self.assertEqual(len(kept_local), 3)
 
-        redacted, cnt = redact_text("电话 13900001111 密钥 sk-1234567890abcdef")
+        redacted, cnt = redact_text("电话 13900000000 密钥 sk-1234567890abcdef")
         self.assertEqual(cnt, 2)
         self.assertIn("[手机已脱敏]", redacted)
         self.assertIn("[密钥已脱敏]", redacted)
 
     def test_mask_providers(self):
-        m = mask_providers({"deepseek": {"name": "DS", "api_key": "sk-1234567890abcdef"}})
-        self.assertNotIn("api_key", m["deepseek"])
-        self.assertTrue(m["deepseek"]["has_api_key"])
-        self.assertEqual(m["deepseek"]["api_key_masked"], "sk-1****cdef")
+        m = mask_providers({"custom": {"name": "Example", "api_key": "sk-1234567890abcdef"}})
+        self.assertNotIn("api_key", m["custom"])
+        self.assertTrue(m["custom"]["has_api_key"])
+        self.assertEqual(m["custom"]["api_key_masked"], "sk-1****cdef")
 
     def test_multi_format_parsers(self):
         # Markdown

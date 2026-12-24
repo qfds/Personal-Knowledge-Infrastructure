@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: knowbase
       POSTGRES_USER: knowbase
-      POSTGRES_PASSWORD: ${PG_PASSWORD:-changeme}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-knowbase_local_only}
     volumes:
       - pgdata:/var/lib/postgresql
     ports:

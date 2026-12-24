@@ -1,8 +1,9 @@
 #!/bin/sh
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 # KnowBase M1 修复：PG18 挂载路径 + Qdrant 健康检查工具。
 set -u
-OUT=/path/to/KnowBase/knowbase/deploy/fix.log
-COMPOSE=/path/to/KnowBase/knowbase/deploy/docker-compose.yml
+OUT=$KB_HOME/deploy/fix.log
+COMPOSE=$KB_HOME/deploy/docker-compose.yml
 : > "$OUT"
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$OUT"; }
 
@@ -34,7 +35,7 @@ services:
     environment:
       POSTGRES_DB: knowbase
       POSTGRES_USER: knowbase
-      POSTGRES_PASSWORD: \${PG_PASSWORD:-changeme}
+      POSTGRES_PASSWORD: \${PG_PASSWORD:-knowbase_local_only}
     volumes:
       - pgdata:/var/lib/postgresql
     ports:
@@ -74,9 +75,9 @@ EOF
 log "compose rewritten"
 
 log "=== recreating containers/volumes ==="
-cd /path/to/KnowBase/knowbase/deploy
+cd $KB_HOME/deploy
 docker compose down -v >>"$OUT" 2>&1 || log "down -v warning"
-docker compose up -d >>"$OUT" 2>&1 || { log "FATAL compose up"; echo FAILED > /path/to/KnowBase/knowbase/deploy/setup.done; exit 1; }
+docker compose up -d >>"$OUT" 2>&1 || { log "FATAL compose up"; echo FAILED > $KB_HOME/deploy/setup.done; exit 1; }
 log "containers recreated"
 
 log "=== waiting for health ==="
@@ -98,10 +99,10 @@ if curl -sf http://127.0.0.1:6333/healthz >>"$OUT" 2>&1; then log "Qdrant host h
 curl -sf http://127.0.0.1:6333/collections >>"$OUT" 2>&1 || true
 
 if [ "$PG_H" = "healthy" ] && [ "$QD_H" = "healthy" ]; then
-  echo COMPLETE > /path/to/KnowBase/knowbase/deploy/setup.done
+  echo COMPLETE > $KB_HOME/deploy/setup.done
   log "=== M1 COMPLETE ==="
 else
-  echo FAILED > /path/to/KnowBase/knowbase/deploy/setup.done
+  echo FAILED > $KB_HOME/deploy/setup.done
   log "=== M1 FAILED ==="
   docker logs kb-postgres >>"$OUT" 2>&1 || true
 fi

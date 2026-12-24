@@ -2,13 +2,13 @@
 # 项目名：KnowBase（原名 PKI，与“公钥基础设施”冲突，已按评审结论改名）
 project:
   name: KnowBase
-  version: "1.0"
+  version: "2.0"
   created_at: "2026-12-17"
 
 # 数据源根目录。使用逻辑名绑定，路径可变、身份不变。
 source_roots:
   - name: LOCAL_D
-    path: "D:\\KnowBaseArchive"
+    path: "D:\\Archive"
     type: local_ssd
     description: "D 盘档案区（待建立，当前为空）"
 
@@ -29,3 +29,10 @@ supported_extensions:
   image: [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif"]
   text: [".txt", ".md", ".html", ".htm", ".csv", ".json", ".xml", ".log"]
   archive: [".zip", ".rar", ".7z", ".gz", ".tar"]
+
+# API 鉴权：Origin 白名单（精确字符串）与 CORS allow_origins 共用此表。
+# 部署时按实际访问地址增删，并重启 API。
+api:
+  allowed_origins:
+    - "http://127.0.0.1:8080"
+    - "http://localhost:8080"

@@ -1,5 +1,6 @@
 #!/bin/sh
-OUT=/path/to/KnowBase/knowbase/deploy/stab.txt
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
+OUT=$KB_HOME/deploy/stab.txt
 : > "$OUT"
 echo "uptime: $(uptime)" >> "$OUT"
 echo "dockerd pid: $(pgrep -f dockerd | head -1)" >> "$OUT"

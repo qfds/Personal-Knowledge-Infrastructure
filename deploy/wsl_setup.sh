@@ -1,11 +1,12 @@
 #!/bin/sh
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 # KnowBase M1：在 WSL2 Ubuntu 内一次性完成 Docker Engine 安装 + 服务启动 + 健康检查。
 # 以 root 运行（wsl -d Ubuntu -u root -- sh knowbase/deploy/wsl_setup.sh）。
-# 所有输出写入 /path/to/KnowBase/knowbase/deploy/setup.log，
+# 所有输出写入 $KB_HOME/deploy/setup.log，
 # 便于从 Windows 侧读取，避免重复越权调用。
 set -u
-LOG=/path/to/KnowBase/knowbase/deploy/setup.log
-DONE=/path/to/KnowBase/knowbase/deploy/setup.done
+LOG=$KB_HOME/deploy/setup.log
+DONE=$KB_HOME/deploy/setup.done
 : > "$LOG"
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$LOG"; }
 fail() { log "FATAL: $*"; echo "FAILED" > "$DONE"; exit 1; }
@@ -61,16 +62,16 @@ QDRANT_TAGS=$(wget -qO- --header="Authorization: Bearer $TOKEN2" "https://regist
 log "PG_IMAGE=postgres:$PG_TAGS | QDRANT_IMAGE=qdrant/qdrant:$QDRANT_TAGS"
 
 # 6. 写入 .env
-cat > /path/to/KnowBase/knowbase/deploy/.env <<EOF
+cat > $KB_HOME/deploy/.env <<EOF
 PG_IMAGE=postgres:$PG_TAGS
 QDRANT_IMAGE=qdrant/qdrant:$QDRANT_TAGS
-PG_PASSWORD=changeme
+PG_PASSWORD=change-me-local-password
 EOF
 log ".env written"
 
 # 7. 拉取镜像并启动 compose
 log "--- pulling images and starting services ---"
-cd /path/to/KnowBase/knowbase/deploy >>"$LOG" 2>&1 || fail "cd deploy"
+cd $KB_HOME/deploy >>"$LOG" 2>&1 || fail "cd deploy"
 docker compose pull >>"$LOG" 2>&1 || fail "docker compose pull"
 docker compose up -d >>"$LOG" 2>&1 || fail "docker compose up"
 log "compose up issued"

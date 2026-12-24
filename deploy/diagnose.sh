@@ -1,7 +1,8 @@
 #!/bin/sh
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 # KnowBase M1 诊断：收集容器日志/状态，尝试常见修复，输出诊断文件。
 set -u
-OUT=/path/to/KnowBase/knowbase/deploy/diagnose.log
+OUT=$KB_HOME/deploy/diagnose.log
 : > "$OUT"
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$OUT"; }
 

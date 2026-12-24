@@ -68,6 +68,21 @@ def parse_text_like(path: str | Path) -> ParsedDocument:
             header = rows[0]
             data_rows = rows[1:]
             cell_range = f"A1:{_col_letter(max(1, len(header)))}{len(rows)}"
+            if len(data_rows) > 2000:
+                # S1-14: TabularObject.rows keeps the first 2000 data rows.
+                # Table ContentUnits below still cover all rows, so the
+                # record lives on the document metadata (the carrier the
+                # ingest path reads to mark the document PARTIAL).
+                result.metadata["truncations"] = [{
+                    "kind": "table_rows",
+                    "location": path.stem,
+                    "truncated": True,
+                    "original_count": len(data_rows),
+                    "kept_count": 2000,
+                    "position": {"first_dropped_index": 2000, "first_dropped_data_row": 2001, "first_dropped_sheet_row": 2002},
+                    "note": "TabularObject.rows keeps the first 2000 data rows; table ContentUnits still cover all rows",
+                }]
+                result.metadata["truncated"] = True
             result.tables.append(TabularObject(
                 table_name=path.stem,
                 columns=header,

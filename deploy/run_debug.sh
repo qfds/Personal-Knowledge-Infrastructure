@@ -1,5 +1,5 @@
 #!/bin/sh
 PY=python3
-cd /path/to/KnowBase
+cd $KB_PARENT
 export PYTHONIOENCODING=utf-8
 "$PY" .tmptemp/debug_stages.py

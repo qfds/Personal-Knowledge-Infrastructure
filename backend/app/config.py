@@ -43,6 +43,42 @@ def load_project_config(path: str | os.PathLike | None = None) -> dict:
     return _load_yaml_file(p)
 
 
+def get_allowed_origins() -> list[str]:
+    """S1-12: exact-string Origin whitelist from config/project.yaml api.allowed_origins."""
+    proj = load_project_config()
+    api = proj.get("api", {}) if isinstance(proj, dict) else {}
+    origins = api.get("allowed_origins") if isinstance(api, dict) else None
+    if isinstance(origins, list):
+        return [str(o) for o in origins if o]
+    return ["http://127.0.0.1:8080", "http://localhost:8080"]
+
+
+def get_api_token() -> str | None:
+    """S1-12: KB_API_TOKEN from KNOWBASE_DIR/deploy/.env (KEY=VALUE lines).
+
+    No dotenv dependency (none is installed). Returns None when the file or
+    the key is missing, or the value is empty (treated as not configured).
+    Never logs the value."""
+    env_path = KNOWBASE_DIR / "deploy" / ".env"
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip() == "KB_API_TOKEN":
+            value = value.strip().strip('"').strip("'")
+            return value or None
+    return None
+
+
 def get_runtime_dirs() -> dict[str, Path]:
     proj = load_project_config()
     rt = proj.get("runtime", {}) if isinstance(proj, dict) else {}
@@ -97,7 +133,7 @@ def get_source_roots() -> list[dict[str, Any]]:
     if not raw_roots:
         raw_roots = [{
             "name": "LOCAL_D",
-            "path": os.getenv("KNOWBASE_ARCHIVE", "D:\\KnowBaseArchive"),
+            "path": os.getenv("KNOWBASE_ARCHIVE", "D:\\Archive"),
             "type": "local_ssd",
             "description": "默认归档目录",
         }]
@@ -127,7 +163,7 @@ def get_primary_root() -> dict[str, Any]:
     roots = get_source_roots()
     return roots[0] if roots else {
         "name": "LOCAL_D",
-        "path": "D:\\KnowBaseArchive",
+        "path": "D:\\Archive",
         "type": "local_ssd",
         "available": False,
         "exists": False,
@@ -163,7 +199,7 @@ def _coerce_config(cfg: dict) -> dict:
     """Normalize known scalar fields to their real types, wherever they live."""
     llm = cfg.get("llm")
     if isinstance(llm, dict):
-        llm["timeout_seconds"] = _num(llm.get("timeout_seconds", 120), 120, int)
+        llm["timeout_seconds"] = _num(llm.get("timeout_seconds", 180), 180, int)
         llm["temperature"] = _num(llm.get("temperature", 0.2), 0.2, float)
         llm["max_tokens"] = _num(llm.get("max_tokens", 2048), 2048, int)
     for section, default in (
@@ -188,16 +224,22 @@ def _coerce_config(cfg: dict) -> dict:
         levels = sec.get("cloud_allowed_levels")
         if not isinstance(levels, list):
             sec["cloud_allowed_levels"] = ["L1", "L2"]
-        sec["redact_pii"] = bool(sec.get("redact_pii", False))
+        sec["redact_pii"] = bool(sec.get("redact_pii", True))
     return cfg
 
 
 def get_security_config(cfg: dict | None = None) -> dict:
     cfg = cfg or load_config()
     sec = cfg.get("security", {})
+    terms = sec.get("redact_terms") or []
+    if not isinstance(terms, list):
+        terms = [terms]
     return {
         "cloud_allowed_levels": list(sec.get("cloud_allowed_levels", ["L1", "L2"])),
-        "redact_pii": bool(sec.get("redact_pii", False)),
+        "redact_pii": bool(sec.get("redact_pii", True)),
+        # M5-4a: customer/project names for literal redaction. Previously
+        # dropped here, so apply_security_gate never saw configured terms.
+        "redact_terms": [str(t) for t in terms if str(t).strip()],
     }
 
 
@@ -212,7 +254,7 @@ def get_llm_config(cfg: dict | None = None) -> dict:
         "base_url": str(provider.get("base_url", "") or ""),
         "api_key": str(provider.get("api_key", "") or ""),
         "model": str(provider.get("model", active) or active),
-        "timeout": _num(llm.get("timeout_seconds", 120), 120, int),
+        "timeout": _num(llm.get("timeout_seconds", 180), 180, int),
         "temperature": _num(llm.get("temperature", 0.2), 0.2, float),
         "max_tokens": _num(llm.get("max_tokens", 2048), 2048, int),
         "providers": llm.get("providers", {}),

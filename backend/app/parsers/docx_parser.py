@@ -162,6 +162,104 @@ def parse_docx(path: str | Path) -> ParsedDocument:
                     ))
                     ordinal += 1
 
+    # Embedded images (word/media/*): OCR each into ocr_text units so
+    # image-only DOCX (e.g. scanned MAS docs) becomes searchable instead
+    # of needs_ocr.  Failures recorded, never silently dropped.
+    _ocr_embedded_images(result, path, ordinal)
     result.metadata["paragraph_count"] = len(result.units)
     result.metadata["table_count"] = len(result.tables)
     return result
+
+
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif"}
+
+
+def _ocr_embedded_images(result: ParsedDocument, path: Path,
+                         ordinal: int) -> None:
+    import logging
+    import os
+    import zipfile
+    log = logging.getLogger("knowbase.docx_parser")
+    if os.getenv("KNOWBASE_DOCX_OCR", "1").strip().lower() in (
+            "0", "false", "no", "off"):
+        return
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = [n for n in zf.namelist()
+                     if n.startswith("word/media/")
+                     and Path(n).suffix.lower() in _IMAGE_SUFFIXES]
+            blobs = [(n, zf.read(n)) for n in names]
+    except Exception as exc:  # noqa: BLE001 - recorded
+        result.metadata["embedded_image_error"] = f"{type(exc).__name__}: {exc}"
+        return
+    # Embedded Visio drawings carry real text in vsdx page XML -- extract
+    # it directly (EMF previews are not OCR-able raster images).
+    try:
+        with zipfile.ZipFile(path) as zf:
+            vsdx = [(n, zf.read(n)) for n in zf.namelist()
+                    if n.startswith("word/embeddings/")
+                    and n.lower().endswith(".vsdx")]
+    except Exception:
+        vsdx = []
+    for name, data in vsdx:
+        try:
+            texts = _extract_vsdx_texts(data)
+        except Exception as exc:  # noqa: BLE001 - recorded
+            result.metadata.setdefault("embedded_vsdx_failed", {})[name] = str(exc)
+            continue
+        if texts:
+            result.units.append(ContentUnit(
+                unit_type="paragraph", ordinal=ordinal,
+                title=f"内嵌 Visio 图文本（{Path(name).name}）",
+                text_content="\n".join(texts),
+                metadata={"source": "docx_embedded_vsdx",
+                          "embedded_file": name,
+                          "shape_text_count": len(texts)}))
+            ordinal += 1
+    if vsdx:
+        result.metadata["embedded_vsdx_count"] = len(vsdx)
+    if not blobs:
+        return
+    from .ocr_parser import ocr_image_bytes
+    done, failed = 0, {}
+    for name, data in blobs:
+        outcome = ocr_image_bytes(data, Path(name).suffix)
+        if outcome["text"]:
+            result.units.append(ContentUnit(
+                unit_type="ocr_text", ordinal=ordinal,
+                title=f"内嵌图片 OCR（{Path(name).name}）",
+                text_content=outcome["text"],
+                metadata={"ocr_mean_confidence": outcome["mean_confidence"],
+                          "ocr_line_count": outcome["line_count"],
+                          "ocr_source": "docx_embedded_image",
+                          "embedded_image": name,
+                          "ocr_low_confidence": outcome["low_confidence"]}))
+            ordinal += 1
+            done += 1
+        else:
+            failed[name] = f"{outcome['ocr_status']}: {outcome['reason']}"
+    result.metadata["embedded_image_count"] = len(blobs)
+    result.metadata["embedded_image_ocr_done"] = done
+    if failed:
+        result.metadata["embedded_image_ocr_failed"] = failed
+    if done == 0:
+        result.metadata["needs_ocr"] = True
+        log.warning("DOCX %s: %d embedded image(s), none OCRed",
+                    path.name, len(blobs))
+
+
+def _extract_vsdx_texts(data: bytes) -> list[str]:
+    """Text shapes from an embedded Visio .vsdx (zip of page XML)."""
+    import html as _html
+    import io
+    import zipfile
+    texts: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as vz:
+        for name in vz.namelist():
+            if "/pages/page" in name and name.endswith(".xml"):
+                xml = vz.read(name).decode("utf-8", errors="ignore")
+                for raw in re.findall(r"<Text[^>]*>(.*?)</Text>", xml, re.S):
+                    clean = _clean(_html.unescape(re.sub(r"<[^>]+>", " ", raw)))
+                    if clean:
+                        texts.append(clean)
+    return texts

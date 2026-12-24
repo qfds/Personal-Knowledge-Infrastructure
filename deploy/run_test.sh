@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end retrieval + chat test via WSL Python interop.
 PY=python3
-cd /path/to/KnowBase
+cd $KB_PARENT
 export PYTHONIOENCODING=utf-8
 "$PY" -c "
 import sys, json
@@ -9,9 +9,9 @@ sys.path.insert(0,'knowbase/backend')
 from app.retrieval.hybrid import Retriever
 r = Retriever()
 for q in [
-    '示例数据中心的服务器部署在哪里，是否有数据出境风险？',
-    '哪些客户的授权在 2025 年到期？',
-    '示例密码卡清除需要收集什么二维码？'
+    '神州网信数据中心的激活服务器部署在哪里，是否有数据出境风险？',
+    '哪些客户的 VDI 授权在 2025 年到期？',
+    'VDI密码卡清除需要收集什么二维码？'
 ]:
     print('='*50)
     print('Q:', q)

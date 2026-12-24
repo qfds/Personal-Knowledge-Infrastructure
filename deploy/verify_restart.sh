@@ -1,10 +1,11 @@
 #!/bin/sh
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 # KnowBase M1 重启与断盘场景验证
 set -u
-OUT=/path/to/KnowBase/knowbase/deploy/restart_verify.log
+OUT=$KB_HOME/deploy/restart_verify.log
 : > "$OUT"
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$OUT"; }
-cd /path/to/KnowBase/knowbase/deploy || exit 1
+cd $KB_HOME/deploy || exit 1
 
 log "=== 1. restart WSL (dockerd must survive) ==="
 docker compose restart >>"$OUT" 2>&1

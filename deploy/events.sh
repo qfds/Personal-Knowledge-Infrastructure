@@ -1,5 +1,6 @@
 #!/bin/sh
-OUT=/path/to/KnowBase/knowbase/deploy/events.txt
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
+OUT=$KB_HOME/deploy/events.txt
 : > "$OUT"
 echo '--- recent container events ---' >> "$OUT"
 docker events --since 10m --until 0s --filter 'container=kb-postgres' --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' >> "$OUT" 2>&1

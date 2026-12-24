@@ -1,5 +1,6 @@
 #!/bin/sh
-OUT=/path/to/KnowBase/knowbase/deploy/status.txt
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
+OUT=$KB_HOME/deploy/status.txt
 : > "$OUT"
 echo "TIME=$(date -u +%H:%M:%S)" >> "$OUT"
 echo "DOCKER_INFO=$(docker info --format '{{.ServerVersion}}' 2>&1)" >> "$OUT"

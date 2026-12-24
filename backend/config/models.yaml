@@ -1,32 +1,19 @@
-# KnowBase 模型配置 —— 由 Web UI 自动更新
+# KnowBase model configuration template.
+# Copy values are placeholders only: fill in your own endpoint, model and
+# API key locally (Web UI settings page). Never commit a filled-in copy.
 llm:
-  active: nvidia
-  timeout_seconds: 120
+  active: mock
+  timeout_seconds: 180
   temperature: 0.2
-  max_tokens: 2048
+  max_tokens: 4096
   providers:
-    deepseek:
-      name: DeepSeek
-      base_url: https://api.deepseek.com/v1
-      api_key: YOUR_DEEPSEEK_API_KEY
-      model: deepseek-chat
-    hy:
-      name: 腾讯混元 Hy
-      base_url: https://api.hunyuan.cloud.tencent.com/v1
-      api_key: ''
-      model: hunyuan-turbo
-    nvidia:
-      name: NVIDIA NIM
-      base_url: https://integrate.api.nvidia.com/v1
-      api_key: YOUR_NVIDIA_API_KEY
-      model: nvidia/nemotron-3-ultra-550b-a55b
     custom:
-      name: 自定义 OpenAI 兼容端点
-      base_url: http://127.0.0.1:11434/v1
-      api_key: ollama
-      model: qwen2.5:7b
+      name: Custom OpenAI-compatible endpoint
+      base_url: ''
+      api_key: ''
+      model: ''
     mock:
-      name: Mock离线联调
+      name: Mock (offline)
       base_url: ''
       api_key: ''
       model: mock
@@ -46,10 +33,8 @@ retrieval:
   rerank_top_n: 60
   final_context: 10
   rrf_k: 60
-  max_per_doc_final: 4    # 最终答案上下文中单文档最多贡献的证据数
-  pool_per_doc: 20        # 重排候选池中单文档最多贡献的候选数，保障跨文档覆盖
+  max_per_doc_final: 4
+  pool_per_doc: 20
 security:
-  cloud_allowed_levels:
-  - L1
-  - L2
-  redact_pii: false
+  cloud_allowed_levels: [L1, L2]
+  redact_pii: true

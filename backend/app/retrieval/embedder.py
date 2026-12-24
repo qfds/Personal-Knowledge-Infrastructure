@@ -40,37 +40,32 @@ class Embedder:
     def ready(self) -> bool:
         return self._model is not None
 
-    @staticmethod
-    def _hashed(texts: list[str], dim: int = 1024) -> list[list[float]]:
-        """Deterministic dev fallback when sentence-transformers/torch unavailable.
-        NOT semantically meaningful — used only to smoke-test the pipeline.
-        """
-        import hashlib
-        out = []
-        for t in texts:
-            vec = [0.0] * dim
-            for tok in t[:4000].split():
-                h = int(hashlib.md5(tok.encode("utf-8")).hexdigest()[:8], 16)
-                vec[h % dim] += 1.0
-                vec[(h >> 13) % dim] += 0.5
-            norm = sum(x * x for x in vec) ** 0.5 or 1.0
-            out.append([x / norm for x in vec])
-        return out
+    _encode_sem = threading.Semaphore(1)
 
-    def encode(self, texts: Iterable[str]) -> list[list[float]]:
+    def encode(self, texts: Iterable[str], *, ingest: bool = False) -> list[list[float]]:
         texts = list(texts)
-        try:
-            model = self._load()
-        except Exception:
-            self.fallback = True
-            return self._hashed(texts, self.dimension)
-        vecs = model.encode(
-            texts,
-            batch_size=self.batch_size,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return [v.tolist() for v in vecs]
+        # S1-01: no fake-vector branch. A model load failure raises here so
+        # ingest fails loudly instead of indexing meaningless vectors.
+        # M4-P: length-sorted batching (encode sorted, restore order);
+        # ingest encodes serialize on a semaphore so parallel parse
+        # workers never run two CPU encodes at once. Query encode is
+        # not gated (QA priority).
+        model = self._load()
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        sorted_texts = [texts[i] for i in order]
+        if ingest:
+            with self._encode_sem:
+                vecs = model.encode(sorted_texts, batch_size=self.batch_size,
+                                    normalize_embeddings=True,
+                                    show_progress_bar=False)
+        else:
+            vecs = model.encode(sorted_texts, batch_size=self.batch_size,
+                                normalize_embeddings=True,
+                                show_progress_bar=False)
+        out: list = [None] * len(texts)
+        for pos, idx in enumerate(order):
+            out[idx] = vecs[pos].tolist()
+        return out
 
     def encode_query(self, text: str) -> list[float]:
         return self.encode([text])[0]
@@ -107,15 +102,9 @@ class Reranker:
     def score(self, query: str, passages: list[str]) -> list[float]:
         if not self.enabled or not passages:
             return [0.0] * len(passages)
-        try:
-            model = self._load()
-        except Exception:
-            # lexical overlap fallback during dev
-            def overlap(p):
-                a = set(query.lower().split())
-                b = set(p.lower().split())
-                return len(a & b) / (len(a | b) or 1)
-            return [overlap(p) for p in passages]
+        # S1-02: no Jaccard/lexical-overlap branch. A model load failure
+        # raises here so retrieval fails loudly instead of fake reranking.
+        model = self._load()
         pairs = [[query, p] for p in passages]
         # Cap token length: BGE-M3 reranker defaults to 8192 tokens, which is
         # far more than needed for 400-800 token chunks and makes CPU inference

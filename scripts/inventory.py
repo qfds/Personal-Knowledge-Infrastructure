@@ -12,7 +12,7 @@
 - 数据源不可用（路径不存在/非目录）时中止并报告，不做“空目录全量扫描”。
 
 用法：
-    python inventory.py --root "D:\\KnowBaseArchive" --root "E:\\Archive02" \
+    python inventory.py --root "D:\\Archive" --root "E:\\Archive02" \
         --out reports/inventory --config config/project.yaml
     python inventory.py --self-test     # 用内置临时样本验证工具本身
 """
@@ -437,7 +437,7 @@ def _parse_simple_yaml(text: str) -> dict:
         name: KnowBase
       source_roots:
         - name: LOCAL_D
-          path: "D:\\\\KnowBaseArchive"
+          path: "D:\\\\Archive"
           type: local_ssd
       supported_extensions:
         pdf: [".pdf"]

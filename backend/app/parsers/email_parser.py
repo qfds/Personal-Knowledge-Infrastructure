@@ -8,6 +8,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from ..canonical import ContentUnit, ParsedDocument
+from .attachments import attachment_stats, parse_attachments
 
 
 class _HTMLStripper(HTMLParser):
@@ -41,7 +42,7 @@ def _normalize_subject(subj: str) -> str:
     return re.sub(r"^(?:(?:re|fw|fwd|回复|转发)\s*[:：]\s*)+", "", subj.strip(), flags=re.IGNORECASE).strip()
 
 
-def parse_eml(path: str | Path) -> ParsedDocument:
+def parse_eml(path: str | Path, _depth: int = 0) -> ParsedDocument:
     path = Path(path)
     raw = path.read_bytes()
     msg = email.message_from_bytes(raw, policy=policy.default)
@@ -60,15 +61,33 @@ def parse_eml(path: str | Path) -> ParsedDocument:
     plain_parts: list[str] = []
     html_parts: list[str] = []
     attachments: list[dict] = []
+    att_items: list[dict] = []
 
     if msg.is_multipart():
-        for part in msg.walk():
+        # Stack traversal: do NOT descend into attachment / nested-message
+        # subtrees (their inner parts are not this email's body).
+        stack = list(msg.iter_parts()) if hasattr(msg, "iter_parts") else []
+        while stack:
+            part = stack.pop(0)
             disp = str(part.get_content_disposition() or "")
             ctype = part.get_content_type()
             fname = part.get_filename()
-            if fname or disp == "attachment":
-                payload = part.get_payload(decode=True) or b""
-                attachments.append({"filename": fname or "unnamed", "content_type": ctype, "size": len(payload)})
+            if fname or disp == "attachment" or ctype == "message/rfc822":
+                if ctype == "message/rfc822":
+                    decoded = part.get_payload(decode=True)
+                    if decoded and (b"Subject:" in decoded[:2000] or b"From:" in decoded[:2000]):
+                        payload = decoded
+                    else:
+                        inner = part.get_payload()
+                        payload = inner[0].as_bytes() if isinstance(inner, list) and inner else (decoded or b"")
+                    fname = fname or "nested.eml"
+                else:
+                    payload = part.get_payload(decode=True) or b""
+                att_items.append({"filename": fname or "unnamed",
+                                  "content_type": ctype, "data": payload})
+                continue
+            if part.is_multipart():
+                stack = list(part.iter_parts()) + stack
                 continue
             if ctype == "text/plain":
                 try:
@@ -100,8 +119,13 @@ def parse_eml(path: str | Path) -> ParsedDocument:
         header_summary += f"\n抄送: {cc}"
     if date_str:
         header_summary += f"\n时间: {date_str}"
-    if attachments:
-        header_summary += f"\n附件: {', '.join(a['filename'] for a in attachments)}"
+    if att_items:
+        header_summary += f"\n附件: {', '.join(a['filename'] for a in att_items)}"
+
+    att_units, att_tables, attachments = parse_attachments(
+        att_items, parent_subject=subject, parent_message_id=message_id,
+        depth=_depth)
+    att_stats = attachment_stats(attachments)
 
     result = ParsedDocument(
         file_name=path.name,
@@ -122,7 +146,8 @@ def parse_eml(path: str | Path) -> ParsedDocument:
             "parser": "email_parser",
             "parser_version": "1.0",
             "thread_key": thread_key,
-            "attachment_count": len(attachments),
+            **att_stats,
+            "has_body": bool(body_text),
         },
     )
 
@@ -147,4 +172,10 @@ def parse_eml(path: str | Path) -> ParsedDocument:
                 parent_ordinal=parent_ord,
             ))
             ordinal += 1
+    for u in att_units:
+        u.ordinal = ordinal
+        u.parent_ordinal = parent_ord
+        result.units.append(u)
+        ordinal += 1
+    result.tables.extend(att_tables)
     return result

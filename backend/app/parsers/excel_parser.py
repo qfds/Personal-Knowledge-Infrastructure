@@ -21,6 +21,18 @@ def _fmt(v) -> str:
     return str(v).strip()
 
 
+def _record_truncation(result: ParsedDocument, record: dict) -> None:
+    """S1-14: record a silent truncation on the parser result.
+
+    Records live on ``result.metadata["truncations"]`` (one dict per site)
+    and ``result.metadata["truncated"]`` is set True. TabularObject has no
+    metadata field, so the document-level list is the carrier the ingest
+    path reads to mark the document PARTIAL (see parent contract).
+    """
+    result.metadata.setdefault("truncations", []).append(record)
+    result.metadata["truncated"] = True
+
+
 def parse_excel(path: str | Path, parquet_dir: Path | None = None, file_stem_id: str | None = None) -> ParsedDocument:
     path = Path(path)
     wb_val = load_workbook(filename=str(path), data_only=True, read_only=True)
@@ -42,7 +54,15 @@ def parse_excel(path: str | Path, parquet_dir: Path | None = None, file_stem_id:
 
             raw_rows: list[list[str]] = []
             formulas: list[dict] = []
+            sheet_rows_truncated = False
             for r_idx, (row_v, row_f) in enumerate(zip(ws_v.iter_rows(values_only=True), ws_f.iter_rows(values_only=True)), start=1):
+                if r_idx > 5000:
+                    # S1-14: the sheet has more than 5000 rows; row 5001+
+                    # was never read. The exact total is unknown (counting
+                    # it would defeat the read cap), so original_count is
+                    # None and more_rows_exist is True.
+                    sheet_rows_truncated = True
+                    break
                 vals = [_fmt(c) for c in row_v]
                 if any(vals):
                     raw_rows.append(vals)
@@ -53,8 +73,20 @@ def parse_excel(path: str | Path, parquet_dir: Path | None = None, file_stem_id:
                             "formula": fv,
                             "cached": _fmt(row_v[c_idx - 1]) if c_idx - 1 < len(row_v) else "",
                         })
-                if r_idx >= 5000:
-                    break
+            if sheet_rows_truncated:
+                sheet_trunc_record = {
+                    "kind": "sheet_rows",
+                    "location": sname,
+                    "truncated": True,
+                    "original_count": None,
+                    "kept_count": 5000,
+                    "more_rows_exist": True,
+                    "position": {"scanned_rows": 5000, "first_unread_row": 5001},
+                    "note": "sheet read stopped at the 5000-row scan cap; exact total unknown",
+                }
+                _record_truncation(result, sheet_trunc_record)
+            else:
+                sheet_trunc_record = None
 
             if not raw_rows:
                 continue
@@ -63,6 +95,25 @@ def parse_excel(path: str | Path, parquet_dir: Path | None = None, file_stem_id:
             norm_rows = [r + [""] * (max_cols - len(r)) for r in raw_rows]
             header = norm_rows[0]
             data_rows = norm_rows[1:]
+            if len(data_rows) > 2000:
+                _record_truncation(result, {
+                    "kind": "table_rows",
+                    "location": sname,
+                    "truncated": True,
+                    "original_count": len(data_rows),
+                    "kept_count": 2000,
+                    "position": {"first_dropped_index": 2000, "first_dropped_data_row": 2001, "first_dropped_sheet_row": 2002},
+                    "note": "TabularObject.rows keeps the first 2000 data rows; table ContentUnits and the parquet export still cover all rows",
+                })
+            if len(formulas) > 500:
+                _record_truncation(result, {
+                    "kind": "formulas",
+                    "location": sname,
+                    "truncated": True,
+                    "original_count": len(formulas),
+                    "kept_count": 500,
+                    "position": {"first_dropped_index": 500},
+                })
             col_end = _col_letter(max(1, max_cols))
             cell_range = f"A1:{col_end}{len(norm_rows)}"
 
@@ -111,7 +162,7 @@ def parse_excel(path: str | Path, parquet_dir: Path | None = None, file_stem_id:
                 sheet_name=sname,
                 section=sname,
                 cell_range=cell_range,
-                metadata={"hidden": is_hidden, "row_count": len(data_rows), "formula_count": len(formulas)},
+                metadata={"hidden": is_hidden, "row_count": len(data_rows), "formula_count": len(formulas), **({"truncation": sheet_trunc_record} if sheet_trunc_record is not None else {})},
             ))
             ordinal += 1
 

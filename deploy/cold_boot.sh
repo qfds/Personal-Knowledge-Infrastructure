@@ -1,6 +1,7 @@
 #!/bin/sh
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 # KnowBase cold-boot verification (run via wsl -u root sh cold_boot.sh)
-LOG=/path/to/KnowBase/knowbase/deploy/cold_boot.log
+LOG=$KB_HOME/deploy/cold_boot.log
 log() { echo "[$(date -u +%H:%M:%S)] $*" >> "$LOG"; }
 log "inner: starting dockerd"
 if ! docker info >/dev/null 2>&1; then
@@ -12,7 +13,7 @@ if ! docker info >/dev/null 2>&1; then
   tail -20 /var/log/dockerd.log >> "$LOG"
   exit 1
 fi
-cd /path/to/KnowBase/knowbase/deploy
+cd $KB_HOME/deploy
 docker compose up -d >> "$LOG" 2>&1
 i=0; PG=unknown; QD=unknown
 for i in $(seq 1 45); do

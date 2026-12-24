@@ -1,5 +1,6 @@
 #!/bin/sh
-OUT=/path/to/KnowBase/knowbase/deploy/health.txt
+KB_HOME="${KB_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
+OUT=$KB_HOME/deploy/health.txt
 : > "$OUT"
 docker ps -a --format '{{.Names}} | {{.Status}}' >> "$OUT" 2>&1
 echo '--- health ---' >> "$OUT"
