@@ -22,6 +22,13 @@ the current `main` branch.
 > All configuration templates ship with empty/placeholder values; fill in
 > your own locally and never commit a filled-in copy.
 
+## Documentation
+
+- **User manual （用户手册）**: [`docs/user-manual.html`](docs/user-manual.html)
+  — a single self-contained HTML file (screenshots embedded, all example
+  data is synthetic). Download it and open in a browser; print to PDF if
+  you need a PDF copy.
+
 ## Features
 
 - **Ingest**: PDF / Word / Excel / PowerPoint (including legacy
