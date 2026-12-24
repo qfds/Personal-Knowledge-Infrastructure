@@ -6,6 +6,17 @@ with traceable evidence citations instead of unsupported generation.
 
 **Version 2.0** — see `VERSION`, `CHANGELOG.md` and `RELEASE-v2.0.md`.
 
+## Version history
+
+| Version | Date | Commit | Notes |
+|---|---|---|---|
+| **2.0** (current, `main`) | 2026-12-24 | [`815e82b`](https://github.com/qfds/Personal-Knowledge-Infrastructure/commit/815e82bfdc0864991f65d667fe545da97a3227aa) | Sanitized code-only release: no data, no model configuration, no keys. |
+| **1.0** (first public upload) | 2026-12-17 | [`40ab906`](https://github.com/qfds/Personal-Knowledge-Infrastructure/commit/40ab906829c9fb85d7afdccc15b974c551dd425e) | Final state of the first upload. Note: its commit title says "KnowBase V2" — that was an internal working name at the time and is **not** version 2.0 above. |
+
+To browse or download version 1.0, open its commit link above and use
+**Browse files** / **Code → Download ZIP** at that commit. Version 2.0 is
+the current `main` branch.
+
 > This repository contains **code only**: no documents, no database or
 > vector data, no model-provider configuration, endpoints or API keys.
 > All configuration templates ship with empty/placeholder values; fill in
